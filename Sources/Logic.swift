@@ -1,0 +1,426 @@
+// Pure logic: tags, grouping, best pick, junk rules. Only Foundation, no Apple-only frameworks.
+import Foundation
+
+// MARK: - Tag dictionary
+
+enum TagKind: Int, Comparable {
+    case keep = 0       // green: why this one is kept
+    case protect        // blue: protected (favourite, edited, in album, hidden)
+    case delete         // red: why deleting is suggested
+    case review         // orange: worth a look, not ticked by default
+    case sensitive      // purple: contains ID/card numbers, suggest hiding instead
+    static func < (a: TagKind, b: TagKind) -> Bool { a.rawValue < b.rawValue }
+}
+
+enum Tag: String, CaseIterable, Hashable {
+    // kept photo
+    case best = "最佳"
+    // protection
+    case favorite = "收藏", edited = "已编辑", inAlbum = "在相册", hidden = "已隐藏"
+    // similar group (relative to the best one)
+    case exactDuplicate = "完全重复", nearDuplicate = "近乎相同", burst = "连拍相似"
+    case blurrier = "更模糊", worseExposure = "曝光较差", worseFace = "人脸较差"
+    case lowerScore = "评分较低", lowerResolution = "分辨率较低"
+    // single photo rules
+    case screenshot = "截图", textPhoto = "文字照", receipt = "票据", tempInfo = "临时信息"
+    case tooDark = "过暗", tooBright = "过曝", veryBlurry = "严重模糊", utility = "工具类照片"
+    case idNumber = "含证件/卡号"
+
+    var kind: TagKind {
+        switch self {
+        case .best: return .keep
+        case .favorite, .edited, .inAlbum, .hidden: return .protect
+        case .utility: return .review
+        case .idNumber: return .sensitive
+        default: return .delete
+        }
+    }
+
+    /// One short line shown on hover, so the tag stays short on the card.
+    var help: String {
+        switch self {
+        case .best: return "这一组里综合评分最高的一张"
+        case .favorite: return "你在“照片”里收藏过"
+        case .edited: return "你在“照片”里编辑过"
+        case .inAlbum: return "在你自己建的相册或共享相册里"
+        case .hidden: return "你把它隐藏了"
+        case .exactDuplicate: return "和保留的那张完全一样"
+        case .nearDuplicate: return "和保留的那张几乎一样"
+        case .burst: return "同一场景连拍，保留的那张更好"
+        case .blurrier: return "比保留的那张模糊"
+        case .worseExposure: return "比保留的那张更暗或更亮"
+        case .worseFace: return "人脸清晰度或表情不如保留的那张"
+        case .lowerScore: return "系统美学评分低于保留的那张"
+        case .lowerResolution: return "分辨率比保留的那张低"
+        case .screenshot: return "屏幕截图"
+        case .textPhoto: return "画面大部分是文字"
+        case .receipt: return "识别到小票、发票或账单"
+        case .tempInfo: return "识别到取件码、车位、登机口等临时信息"
+        case .tooDark: return "画面几乎全黑"
+        case .tooBright: return "画面大面积过曝"
+        case .veryBlurry: return "严重模糊"
+        case .utility: return "系统判断为记录用途的照片（文件、白板、物品等）"
+        case .idNumber: return "识别到身份证号或银行卡号，建议移到“已隐藏”而不是删除"
+        }
+    }
+}
+
+// MARK: - Per-photo features (filled by the analyzer)
+
+struct PhotoFeatures {
+    var id: String                 // PHAsset.localIdentifier
+    var date: Date?
+    var pixelWidth: Int
+    var pixelHeight: Int
+    var fileSize: Int64            // bytes, 0 if unknown
+    var isScreenshot: Bool
+    var isFavorite: Bool
+    var isEdited: Bool
+    var inUserAlbum: Bool
+    var isHidden: Bool
+    var analysed: Bool = false     // false: no local preview could be read
+    var aesthetics: Float?         // Vision overall score, -1...1
+    var isUtility: Bool = false    // Vision aesthetics isUtility
+    var faceQuality: Float?        // best face capture quality 0...1, nil = no face
+    var faceCount: Int = 0
+    var sharpness: Double = 0      // variance of Laplacian on a 256px grey image
+    var brightness: Double = 0.5   // mean 0...1
+    var darkFraction: Double = 0   // share of pixels < 0.06
+    var brightFraction: Double = 0 // share of pixels > 0.96
+    var textArea: Double = 0       // share of the frame covered by text boxes
+    var text: String = ""
+    var dHash: UInt64 = 0
+
+    var protected: Bool { isFavorite || isEdited || inUserAlbum || isHidden }
+    var protectTags: [Tag] {
+        var t: [Tag] = []
+        if isFavorite { t.append(.favorite) }
+        if isEdited { t.append(.edited) }
+        if inUserAlbum { t.append(.inAlbum) }
+        if isHidden { t.append(.hidden) }
+        return t
+    }
+    var pixels: Int { pixelWidth * pixelHeight }
+}
+
+/// The part of PhotoFeatures that comes from looking at the picture. Saved in the local cache so a photo
+/// is only analysed again when it changes. Album, favourite and hidden state are read fresh every scan.
+struct VisionPart: Codable {
+    var analysed: Bool
+    var ocrDone: Bool
+    var aesthetics: Float?
+    var isUtility: Bool
+    var faceQuality: Float?
+    var faceCount: Int
+    var sharpness: Double
+    var brightness: Double
+    var darkFraction: Double
+    var brightFraction: Double
+    var textArea: Double
+    var text: String
+    var dHash: UInt64
+
+    init(_ f: PhotoFeatures, ocrDone: Bool) {
+        analysed = f.analysed; self.ocrDone = ocrDone
+        aesthetics = f.aesthetics; isUtility = f.isUtility
+        faceQuality = f.faceQuality; faceCount = f.faceCount
+        sharpness = f.sharpness; brightness = f.brightness
+        darkFraction = f.darkFraction; brightFraction = f.brightFraction
+        textArea = f.textArea; text = f.text; dHash = f.dHash
+    }
+
+    func apply(to f: inout PhotoFeatures) {
+        f.analysed = analysed
+        f.aesthetics = aesthetics; f.isUtility = isUtility
+        f.faceQuality = faceQuality; f.faceCount = faceCount
+        f.sharpness = sharpness; f.brightness = brightness
+        f.darkFraction = darkFraction; f.brightFraction = brightFraction
+        f.textArea = textArea; f.text = text; f.dHash = dHash
+    }
+}
+
+// MARK: - Results
+
+enum Suggestion { case keep, delete, review, hide, none }
+
+struct Verdict {
+    var suggestion: Suggestion
+    var tags: [Tag]
+    /// ticked by default: only suggested deletions of unprotected photos
+    var preselected: Bool { suggestion == .delete }
+}
+
+struct SimilarGroup: Identifiable {
+    let id: String               // id of the best photo
+    var members: [String]        // best first
+    var bestID: String { members[0] }
+}
+
+struct Analysis {
+    var groups: [SimilarGroup] = []
+    var verdicts: [String: Verdict] = [:]
+    /// junk category -> photo ids (photos not in a similar group)
+    var junk: [Tag: [String]] = [:]
+}
+
+// MARK: - Rules (one place for every number)
+
+struct Rules {
+    var windowSeconds: Double = 600     // only compare photos taken this close together
+    var distance: Float = 0.5           // feature-print distance threshold (smaller = stricter)
+    var nearDuplicate: Float = 0.2
+    var blurryRatio = 0.6               // sharper photo has at least 1/0.6 x the sharpness
+    var veryBlurry = 40.0               // absolute Laplacian variance
+    var darkMean = 0.08, darkShare = 0.85
+    var brightShare = 0.6
+    var textPhotoArea = 0.18, textReviewArea = 0.08
+    var maxBlock = 120                  // split very long bursts so grouping stays fast
+}
+
+// MARK: - Image metrics on a grey buffer (values 0...255, row-major)
+
+enum Metrics {
+    static func sharpness(_ g: [UInt8], width w: Int, height h: Int) -> Double {
+        guard w > 2, h > 2 else { return 0 }
+        var sum = 0.0, sum2 = 0.0, n = 0.0
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let c = Double(g[y * w + x])
+                let lap = Double(g[(y - 1) * w + x]) + Double(g[(y + 1) * w + x])
+                    + Double(g[y * w + x - 1]) + Double(g[y * w + x + 1]) - 4 * c
+                sum += lap; sum2 += lap * lap; n += 1
+            }
+        }
+        let mean = sum / n
+        return sum2 / n - mean * mean
+    }
+
+    static func exposure(_ g: [UInt8]) -> (mean: Double, dark: Double, bright: Double) {
+        guard !g.isEmpty else { return (0.5, 0, 0) }
+        var s = 0, d = 0, b = 0
+        for v in g {
+            s += Int(v)
+            if v < 15 { d += 1 }
+            if v > 245 { b += 1 }
+        }
+        let n = Double(g.count)
+        return (Double(s) / n / 255, Double(d) / n, Double(b) / n)
+    }
+
+    /// 64-bit difference hash from a 9x8 grey thumbnail.
+    static func dHash(_ g9x8: [UInt8]) -> UInt64 {
+        guard g9x8.count == 72 else { return 0 }
+        var h: UInt64 = 0
+        for y in 0..<8 {
+            for x in 0..<8 {
+                h <<= 1
+                if g9x8[y * 9 + x] > g9x8[y * 9 + x + 1] { h |= 1 }
+            }
+        }
+        return h
+    }
+}
+
+// MARK: - Text rules
+
+enum TextRules {
+    static let receipt = ["合计", "总计", "小计", "实收", "应付", "发票", "收据", "小票", "账单", "TOTAL", "SUBTOTAL", "RECEIPT", "INVOICE", "GST", "TAX"]
+    static let temp = ["取件码", "取餐码", "验证码", "车位", "停车", "登机口", "座位", "柜号", "提货码", "GATE", "SEAT", "PARKING", "LEVEL"]
+
+    static func has(_ text: String, _ words: [String]) -> Bool {
+        let up = text.uppercased()
+        return words.contains { up.contains($0.uppercased()) }
+    }
+
+    static func hasIDNumber(_ text: String) -> Bool {
+        let compact = text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "")
+        let patterns = ["[1-9][0-9]{16}[0-9Xx]",      // China ID
+                        "[STFGM][0-9]{7}[A-Z]",          // Singapore NRIC/FIN
+                        "[0-9]{16,19}"]                   // card numbers
+        for p in patterns where compact.range(of: p, options: .regularExpression) != nil {
+            if p == "[0-9]{16,19}" {
+                // card numbers must pass the Luhn check, so long order numbers don't count
+                if let r = compact.range(of: p, options: .regularExpression), luhn(String(compact[r])) { return true }
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    static func luhn(_ s: String) -> Bool {
+        var sum = 0
+        for (i, ch) in s.reversed().enumerated() {
+            guard var d = ch.wholeNumberValue else { return false }
+            if i % 2 == 1 { d *= 2; if d > 9 { d -= 9 } }
+            sum += d
+        }
+        return sum % 10 == 0
+    }
+}
+
+// MARK: - Grouping and decisions
+
+enum Analyzer {
+    /// distance(a, b) is supplied by the caller (Vision feature prints); nil = not comparable.
+    static func run(_ photos: [PhotoFeatures], rules: Rules,
+                    distance: (String, String) -> Float?) -> Analysis {
+        let ok = photos.filter { $0.analysed }
+        // screenshots go to their own category instead of being grouped as similar photos
+        let groupable = ok.filter { !$0.isScreenshot }
+        let byID = Dictionary(ok.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var out = Analysis()
+
+        // 1. similar groups inside time blocks
+        let dated = groupable.filter { $0.date != nil }.sorted { $0.date! < $1.date! }
+        var blocks: [[PhotoFeatures]] = []
+        var cur: [PhotoFeatures] = []
+        for p in dated {
+            if let last = cur.last, p.date!.timeIntervalSince(last.date!) > rules.windowSeconds || cur.count >= rules.maxBlock {
+                blocks.append(cur); cur = []
+            }
+            cur.append(p)
+        }
+        if !cur.isEmpty { blocks.append(cur) }
+
+        var grouped = Set<String>()
+        for b in blocks where b.count > 1 {
+            for cluster in cluster(b.map { $0.id }, threshold: rules.distance, distance: distance) where cluster.count > 1 {
+                let members = cluster.compactMap { byID[$0] }
+                let best = pickBest(members)
+                let rest = members.filter { $0.id != best.id }
+                    .sorted { score($0) > score($1) }
+                out.groups.append(SimilarGroup(id: best.id, members: [best.id] + rest.map { $0.id }))
+                out.verdicts[best.id] = Verdict(suggestion: .keep, tags: [.best] + best.protectTags)
+                for p in rest {
+                    var tags = compare(p, to: best, rules: rules, distance: distance(p.id, best.id))
+                    if p.protected {
+                        tags += p.protectTags
+                        out.verdicts[p.id] = Verdict(suggestion: .review, tags: tags)
+                    } else {
+                        out.verdicts[p.id] = Verdict(suggestion: .delete, tags: tags)
+                    }
+                    grouped.insert(p.id)
+                }
+                grouped.insert(best.id)
+            }
+        }
+
+        // 2. exact duplicates anywhere in the library (same dHash and same aspect ratio)
+        var byHash: [UInt64: [PhotoFeatures]] = [:]
+        for p in groupable where p.dHash != 0 && !grouped.contains(p.id) { byHash[p.dHash, default: []].append(p) }
+        for (_, same) in byHash where same.count > 1 {
+            let best = same.max { a, b in (a.protected ? 1 : 0, a.pixels, a.fileSize) < (b.protected ? 1 : 0, b.pixels, b.fileSize) }!
+            let rest = same.filter { $0.id != best.id }
+            out.groups.append(SimilarGroup(id: best.id, members: [best.id] + rest.map { $0.id }))
+            out.verdicts[best.id] = Verdict(suggestion: .keep, tags: [.best] + best.protectTags)
+            grouped.insert(best.id)
+            for p in rest {
+                var tags: [Tag] = [.exactDuplicate]
+                if p.pixels < best.pixels { tags.append(.lowerResolution) }
+                out.verdicts[p.id] = p.protected ? Verdict(suggestion: .review, tags: tags + p.protectTags)
+                                                 : Verdict(suggestion: .delete, tags: tags)
+                grouped.insert(p.id)
+            }
+        }
+        out.groups.sort { (byID[$0.bestID]?.date ?? .distantPast) > (byID[$1.bestID]?.date ?? .distantPast) }
+
+        // 3. single-photo rules for everything else (photos without a preview only get the screenshot rule)
+        for p in photos where !grouped.contains(p.id) {
+            guard let j = junk(p, rules: rules) else { continue }
+            out.verdicts[p.id] = j.1
+            out.junk[j.0, default: []].append(p.id)
+        }
+        return out
+    }
+
+    /// Average-linkage agglomerative clustering on a small block.
+    static func cluster(_ ids: [String], threshold: Float, distance: (String, String) -> Float?) -> [[String]] {
+        let n = ids.count
+        var d = Array(repeating: Array(repeating: Float.infinity, count: n), count: n)
+        for i in 0..<n { for j in (i + 1)..<n {
+            let v = distance(ids[i], ids[j]) ?? .infinity
+            d[i][j] = v; d[j][i] = v
+        } }
+        var clusters: [[Int]] = (0..<n).map { [$0] }
+        while clusters.count > 1 {
+            var bestPair = (0, 0), bestVal = Float.infinity
+            for a in 0..<clusters.count {
+                for b in (a + 1)..<clusters.count {
+                    var s: Float = 0
+                    var finite = true
+                    for i in clusters[a] { for j in clusters[b] {
+                        if !d[i][j].isFinite { finite = false }
+                        s += d[i][j]
+                    } }
+                    guard finite else { continue }
+                    let avg = s / Float(clusters[a].count * clusters[b].count)
+                    if avg < bestVal { bestVal = avg; bestPair = (a, b) }
+                }
+            }
+            if bestVal > threshold { break }
+            clusters[bestPair.0] += clusters[bestPair.1]
+            clusters.remove(at: bestPair.1)
+        }
+        return clusters.map { $0.sorted().map { ids[$0] } }
+    }
+
+    /// Higher is better. Every term is roughly 0...1.
+    static func score(_ p: PhotoFeatures) -> Double {
+        var s = 0.0
+        if let a = p.aesthetics { s += Double(a + 1) / 2 * 1.0 }
+        s += min(p.sharpness / 400, 1) * 0.8
+        if let f = p.faceQuality { s += Double(f) * 0.8 }
+        s -= abs(p.brightness - 0.5) * 0.6
+        s -= (p.darkFraction + p.brightFraction) * 0.5
+        return s
+    }
+
+    static func pickBest(_ members: [PhotoFeatures]) -> PhotoFeatures {
+        // a favourite or edited photo always wins: you already chose it
+        if let fav = members.filter({ $0.isFavorite || $0.isEdited }).max(by: { score($0) < score($1) }) { return fav }
+        return members.max { score($0) < score($1) }!
+    }
+
+    static func compare(_ p: PhotoFeatures, to best: PhotoFeatures, rules: Rules, distance: Float?) -> [Tag] {
+        var t: [Tag] = []
+        if p.dHash != 0 && p.dHash == best.dHash { t.append(.exactDuplicate) }
+        else if let d = distance, d < rules.nearDuplicate { t.append(.nearDuplicate) }
+        else { t.append(.burst) }
+        if best.sharpness > 0 && p.sharpness < best.sharpness * rules.blurryRatio { t.append(.blurrier) }
+        let pe = abs(p.brightness - 0.5) + p.darkFraction + p.brightFraction
+        let be = abs(best.brightness - 0.5) + best.darkFraction + best.brightFraction
+        if pe > be + 0.15 { t.append(.worseExposure) }
+        if let bf = best.faceQuality, let pf = p.faceQuality, pf < bf - 0.15 { t.append(.worseFace) }
+        else if best.faceQuality != nil && p.faceQuality == nil && best.faceCount > 0 { t.append(.worseFace) }
+        if let ba = best.aesthetics, let pa = p.aesthetics, pa < ba - 0.15 { t.append(.lowerScore) }
+        if Double(p.pixels) < Double(best.pixels) * 0.7 { t.append(.lowerResolution) }
+        return t
+    }
+
+    static func junk(_ p: PhotoFeatures, rules: Rules) -> (Tag, Verdict)? {
+        func v(_ s: Suggestion, _ tags: [Tag]) -> Verdict {
+            if p.protected && s == .delete { return Verdict(suggestion: .review, tags: tags + p.protectTags) }
+            return Verdict(suggestion: s, tags: tags + (p.protected ? p.protectTags : []))
+        }
+        if TextRules.hasIDNumber(p.text) { return (.idNumber, Verdict(suggestion: .hide, tags: [.idNumber] + p.protectTags)) }
+        if !p.analysed {
+            return p.isScreenshot ? (.screenshot, v(.delete, [.screenshot])) : nil
+        }
+        if p.isScreenshot {
+            var tags: [Tag] = [.screenshot]
+            if TextRules.has(p.text, TextRules.receipt) { tags.append(.receipt) }
+            if TextRules.has(p.text, TextRules.temp) { tags.append(.tempInfo) }
+            return (.screenshot, v(.delete, tags))
+        }
+        if p.brightness < rules.darkMean && p.darkFraction > rules.darkShare { return (.tooDark, v(.delete, [.tooDark])) }
+        if p.brightFraction > rules.brightShare { return (.tooBright, v(.delete, [.tooBright])) }
+        if p.sharpness < rules.veryBlurry && p.faceCount == 0 { return (.veryBlurry, v(.delete, [.veryBlurry])) }
+        if TextRules.has(p.text, TextRules.receipt) { return (.receipt, v(.delete, [.receipt])) }
+        if TextRules.has(p.text, TextRules.temp) && p.faceCount == 0 { return (.tempInfo, v(.delete, [.tempInfo])) }
+        if p.textArea >= rules.textPhotoArea && p.faceCount == 0 { return (.textPhoto, v(.delete, [.textPhoto])) }
+        if p.textArea >= rules.textReviewArea && p.faceCount == 0 { return (.textPhoto, v(.review, [.textPhoto])) }
+        if p.isUtility && p.faceCount == 0 { return (.utility, v(.review, [.utility])) }
+        return nil
+    }
+}

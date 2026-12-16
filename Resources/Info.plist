@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+	<key>CFBundleDisplayName</key><string>照片清理</string>
+	<key>CFBundleName</key><string>照片清理</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundleExecutable</key><string>PhotoCleaner</string>
+	<key>CFBundleIdentifier</key><string>local.photocleaner.app</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>0.2.3</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSPhotoLibraryUsageDescription</key><string>分析你的照片，找出相似照片和杂图，并在你确认后删除你勾选的照片。所有分析都在这台 Mac 上完成，不上传。</string>
+</dict>
+</plist>

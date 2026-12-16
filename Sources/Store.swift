@@ -1,6 +1,7 @@
 // Local files the app keeps between runs, all under ~/Library/Application Support/PhotoCleaner:
 //   cache.sqlite  analysis results, so a photo is only analysed again when it changes
 //   deleted.json  a record of every deletion (count, size, tags) and small thumbnails in deleted-thumbs/
+//   batches.json  the whole-library batch run: one summary per batch and whether you have reviewed it
 // Nothing here leaves the Mac.
 import AppKit
 import Foundation
@@ -25,7 +26,7 @@ enum AppFiles {
 
 final class AnalysisCache {
     /// Bump when the analysis itself changes, so old results are redone.
-    static let version: Int32 = 1
+    static let version: Int32 = 2     // 2: subject sharpness and closed eyes
 
     struct Row {
         var id: String
@@ -37,7 +38,7 @@ final class AnalysisCache {
     struct Entry {
         var mod: Double
         var part: Data
-        var print: Data?
+        var hasPrint: Bool
     }
 
     private var db: OpaquePointer?
@@ -56,23 +57,44 @@ final class AnalysisCache {
 
     private func exec(_ sql: String) { if let db { sqlite3_exec(db, sql, nil, nil, nil) } }
 
-    /// Every cached photo of the current version. Decoding happens later, per photo, on the scan threads.
-    func loadAll() -> [String: Entry] {
+    /// Cached results for these photos only (current version). Prints are loaded separately with loadPrints,
+    /// so a batch of a large library never pulls every feature print into memory.
+    func loadMeta(ids: [String]) -> [String: Entry] {
+        var out = [String: Entry]()
+        forChunks(ids, sql: "SELECT id, mod, part, print IS NOT NULL FROM photo WHERE ver = ? AND id IN") { st in
+            guard let c = sqlite3_column_text(st, 0) else { return }
+            out[String(cString: c)] = Entry(mod: sqlite3_column_double(st, 1),
+                                            part: AnalysisCache.blob(st, 2) ?? Data(),
+                                            hasPrint: sqlite3_column_int(st, 3) != 0)
+        }
+        return out
+    }
+
+    func loadPrints(ids: [String]) -> [String: Data] {
+        var out = [String: Data]()
+        forChunks(ids, sql: "SELECT id, print FROM photo WHERE ver = ? AND print IS NOT NULL AND id IN") { st in
+            guard let c = sqlite3_column_text(st, 0), let d = AnalysisCache.blob(st, 1) else { return }
+            out[String(cString: c)] = d
+        }
+        return out
+    }
+
+    /// Runs `sql (?, ?, ...)` for the ids in chunks of 400, calling row for every result row.
+    private func forChunks(_ ids: [String], sql: String, row: (OpaquePointer?) -> Void) {
         q.sync {
-            var out = [String: Entry]()
-            guard let db else { return out }
-            var st: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT id, mod, part, print FROM photo WHERE ver = ?", -1, &st, nil) == SQLITE_OK else { return out }
-            defer { sqlite3_finalize(st) }
-            sqlite3_bind_int(st, 1, AnalysisCache.version)
-            while sqlite3_step(st) == SQLITE_ROW {
-                guard let c = sqlite3_column_text(st, 0) else { continue }
-                let id = String(cString: c)
-                let mod = sqlite3_column_double(st, 1)
-                let part = AnalysisCache.blob(st, 2) ?? Data()
-                out[id] = Entry(mod: mod, part: part, print: AnalysisCache.blob(st, 3))
+            guard let db else { return }
+            var i = 0
+            while i < ids.count {
+                let chunk = Array(ids[i..<min(i + 400, ids.count)])
+                i += 400
+                let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                var st: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql + " (" + marks + ")", -1, &st, nil) == SQLITE_OK else { continue }
+                sqlite3_bind_int(st, 1, AnalysisCache.version)
+                for (k, id) in chunk.enumerated() { sqlite3_bind_text(st, Int32(k + 2), id, -1, AnalysisCache.transient) }
+                while sqlite3_step(st) == SQLITE_ROW { row(st) }
+                sqlite3_finalize(st)
             }
-            return out
         }
     }
 
@@ -132,10 +154,10 @@ final class AnalysisCache {
         }
     }
 
-    static func decode(_ e: Entry) -> (VisionPart, VNFeaturePrintObservation?)? {
-        guard let part = try? JSONDecoder().decode(VisionPart.self, from: e.part) else { return nil }
-        let pr = e.print.flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: $0) }
-        return (part, pr)
+    static func decodePart(_ d: Data) -> VisionPart? { try? JSONDecoder().decode(VisionPart.self, from: d) }
+
+    static func decodePrint(_ d: Data) -> VNFeaturePrintObservation? {
+        try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: d)
     }
 }
 
@@ -226,4 +248,45 @@ enum ThumbJPEG {
     static func make(_ cg: CGImage) -> Data? {
         NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
     }
+}
+
+// MARK: - Whole-library batches
+
+/// One batch of the whole-library run. Photos are newest first; a batch is found again by its first and last photo.
+struct BatchRecord: Codable, Identifiable {
+    enum State: String, Codable { case waiting, working, ready, reviewed, stopped }
+    var number: Int              // 1 = newest
+    var firstID: String
+    var lastID: String
+    var newest: Date?
+    var oldest: Date?
+    var count: Int
+    var groups = 0
+    var needsPick = 0            // groups where you choose the keeper
+    var suggested = 0            // photos ticked for deletion
+    var suggestedBytes: Int64 = 0
+    var junk = 0                 // photos caught by single-photo rules
+    var state: State = .waiting
+    var id: Int { number }
+}
+
+final class BatchStore {
+    private let file = AppFiles.dir.appendingPathComponent("batches.json")
+
+    struct Saved: Codable {
+        var size: Int
+        var made: Date
+        var batches: [BatchRecord]
+    }
+
+    func load() -> Saved? {
+        guard let d = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder.iso.decode(Saved.self, from: d)
+    }
+
+    func save(_ s: Saved) {
+        if let d = try? JSONEncoder.iso.encode(s) { try? d.write(to: file, options: .atomic) }
+    }
+
+    func clear() { try? FileManager.default.removeItem(at: file) }
 }

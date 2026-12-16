@@ -14,13 +14,15 @@ enum TagKind: Int, Comparable {
 
 enum Tag: String, CaseIterable, Hashable {
     // kept photo
-    case best = "最佳"
+    case best = "最佳", userPick = "你选的"
+    // the two ranking methods disagree, or the photos are too close to call
+    case closeCall = "需要你挑"
     // protection
     case favorite = "收藏", edited = "已编辑", inAlbum = "在相册", hidden = "已隐藏"
     // similar group (relative to the best one)
     case exactDuplicate = "完全重复", nearDuplicate = "近乎相同", burst = "连拍相似"
     case blurrier = "更模糊", worseExposure = "曝光较差", worseFace = "人脸较差"
-    case lowerScore = "评分较低", lowerResolution = "分辨率较低"
+    case lowerScore = "评分较低", lowerResolution = "分辨率较低", closedEyes = "闭眼"
     // single photo rules
     case screenshot = "截图", textPhoto = "文字照", receipt = "票据", tempInfo = "临时信息"
     case tooDark = "过暗", tooBright = "过曝", veryBlurry = "严重模糊", utility = "工具类照片"
@@ -28,9 +30,9 @@ enum Tag: String, CaseIterable, Hashable {
 
     var kind: TagKind {
         switch self {
-        case .best: return .keep
+        case .best, .userPick: return .keep
         case .favorite, .edited, .inAlbum, .hidden: return .protect
-        case .utility: return .review
+        case .utility, .closeCall: return .review
         case .idNumber: return .sensitive
         default: return .delete
         }
@@ -40,9 +42,12 @@ enum Tag: String, CaseIterable, Hashable {
     var help: String {
         switch self {
         case .best: return "这一组里综合评分最高的一张"
+        case .userPick: return "你点了“设为保留”"
+        case .closeCall: return "两种挑选方法意见不一致，或几张差别很小，所以没有预先勾选。点你想留的那张的“设为保留”"
+        case .closedEyes: return "有人闭眼，保留的那张没有"
         case .favorite: return "你在“照片”里收藏过"
         case .edited: return "你在“照片”里编辑过"
-        case .inAlbum: return "在你自己建的相册或共享相册里"
+        case .inAlbum: return "在某个相册里（包括 App 自动建的相册）。只是提示，不会阻止勾选"
         case .hidden: return "你把它隐藏了"
         case .exactDuplicate: return "和保留的那张完全一样"
         case .nearDuplicate: return "和保留的那张几乎一样"
@@ -90,8 +95,15 @@ struct PhotoFeatures {
     var textArea: Double = 0       // share of the frame covered by text boxes
     var text: String = ""
     var dHash: UInt64 = 0
+    var subjectSharpness: Double?  // sharpness of the faces or the main subject only, nil = whole frame
+    var facesWithEyes = 0          // faces big enough to judge the eyes
+    var eyesClosed = 0             // of those, faces with closed eyes
+    var isBurstPick = false        // the photo the camera or you picked from a burst
+    var userKept = false           // you pressed "keep this one" in its group
 
-    var protected: Bool { isFavorite || isEdited || inUserAlbum || isHidden }
+    /// Favourites, edited and hidden photos are never ticked automatically. Being in an album is only shown,
+    /// because many apps put photos in albums on their own (WeChat and others).
+    var protected: Bool { isFavorite || isEdited || isHidden }
     var protectTags: [Tag] {
         var t: [Tag] = []
         if isFavorite { t.append(.favorite) }
@@ -119,6 +131,9 @@ struct VisionPart: Codable {
     var textArea: Double
     var text: String
     var dHash: UInt64
+    var subjectSharpness: Double?
+    var facesWithEyes: Int
+    var eyesClosed: Int
 
     init(_ f: PhotoFeatures, ocrDone: Bool) {
         analysed = f.analysed; self.ocrDone = ocrDone
@@ -127,6 +142,7 @@ struct VisionPart: Codable {
         sharpness = f.sharpness; brightness = f.brightness
         darkFraction = f.darkFraction; brightFraction = f.brightFraction
         textArea = f.textArea; text = f.text; dHash = f.dHash
+        subjectSharpness = f.subjectSharpness; facesWithEyes = f.facesWithEyes; eyesClosed = f.eyesClosed
     }
 
     func apply(to f: inout PhotoFeatures) {
@@ -136,6 +152,7 @@ struct VisionPart: Codable {
         f.sharpness = sharpness; f.brightness = brightness
         f.darkFraction = darkFraction; f.brightFraction = brightFraction
         f.textArea = textArea; f.text = text; f.dHash = dHash
+        f.subjectSharpness = subjectSharpness; f.facesWithEyes = facesWithEyes; f.eyesClosed = eyesClosed
     }
 }
 
@@ -153,6 +170,9 @@ struct Verdict {
 struct SimilarGroup: Identifiable {
     let id: String               // id of the best photo
     var members: [String]        // best first
+    /// true: both ranking methods agree and the gap is clear, the rest are ticked.
+    /// false: "needs your pick", nothing is ticked until you choose.
+    var confident: Bool
     var bestID: String { members[0] }
 }
 
@@ -161,12 +181,14 @@ struct Analysis {
     var verdicts: [String: Verdict] = [:]
     /// junk category -> photo ids (photos not in a similar group)
     var junk: [Tag: [String]] = [:]
+    /// similar groups not listed because every photo except the kept one is a favourite, edited or hidden
+    var skippedGroups = 0
 }
 
 // MARK: - Rules (one place for every number)
 
 struct Rules {
-    var windowSeconds: Double = 600     // only compare photos taken this close together
+    var windowSeconds: Double = 180     // burst gap: a longer gap between two photos starts a new segment
     var distance: Float = 0.5           // feature-print distance threshold (smaller = stricter)
     var nearDuplicate: Float = 0.2
     var blurryRatio = 0.6               // sharper photo has at least 1/0.6 x the sharpness
@@ -175,6 +197,8 @@ struct Rules {
     var brightShare = 0.6
     var textPhotoArea = 0.18, textReviewArea = 0.08
     var maxBlock = 120                  // split very long bursts so grouping stays fast
+    var eyesClosedRatio = 0.18          // eye height / eye width below this counts as closed
+    var confidentGap = 0.08             // best must lead the runner-up by this much (0...1 scale)
 }
 
 // MARK: - Image metrics on a grey buffer (values 0...255, row-major)
@@ -287,22 +311,13 @@ enum Analyzer {
         for b in blocks where b.count > 1 {
             for cluster in cluster(b.map { $0.id }, threshold: rules.distance, distance: distance) where cluster.count > 1 {
                 let members = cluster.compactMap { byID[$0] }
-                let best = pickBest(members)
-                let rest = members.filter { $0.id != best.id }
-                    .sorted { score($0) > score($1) }
-                out.groups.append(SimilarGroup(id: best.id, members: [best.id] + rest.map { $0.id }))
-                out.verdicts[best.id] = Verdict(suggestion: .keep, tags: [.best] + best.protectTags)
-                for p in rest {
-                    var tags = compare(p, to: best, rules: rules, distance: distance(p.id, best.id))
-                    if p.protected {
-                        tags += p.protectTags
-                        out.verdicts[p.id] = Verdict(suggestion: .review, tags: tags)
-                    } else {
-                        out.verdicts[p.id] = Verdict(suggestion: .delete, tags: tags)
-                    }
-                    grouped.insert(p.id)
+                let r = rank(members, rules: rules)
+                var confident = r.confident
+                // near-identical copies: which one stays hardly matters, so this is never a hard call
+                if r.order.dropFirst().allSatisfy({ (distance($0.id, r.best.id) ?? 1) < rules.nearDuplicate }) { confident = true }
+                add(r.best, rest: Array(r.order.dropFirst()), confident: confident, to: &out, grouped: &grouped) { p in
+                    compare(p, to: r.best, rules: rules, distance: distance(p.id, r.best.id))
                 }
-                grouped.insert(best.id)
             }
         }
 
@@ -310,17 +325,13 @@ enum Analyzer {
         var byHash: [UInt64: [PhotoFeatures]] = [:]
         for p in groupable where p.dHash != 0 && !grouped.contains(p.id) { byHash[p.dHash, default: []].append(p) }
         for (_, same) in byHash where same.count > 1 {
-            let best = same.max { a, b in (a.protected ? 1 : 0, a.pixels, a.fileSize) < (b.protected ? 1 : 0, b.pixels, b.fileSize) }!
+            let best = same.first(where: { $0.userKept })
+                ?? same.max { a, b in (a.protected ? 1 : 0, a.pixels, a.fileSize) < (b.protected ? 1 : 0, b.pixels, b.fileSize) }!
             let rest = same.filter { $0.id != best.id }
-            out.groups.append(SimilarGroup(id: best.id, members: [best.id] + rest.map { $0.id }))
-            out.verdicts[best.id] = Verdict(suggestion: .keep, tags: [.best] + best.protectTags)
-            grouped.insert(best.id)
-            for p in rest {
+            add(best, rest: rest, confident: true, to: &out, grouped: &grouped) { p in
                 var tags: [Tag] = [.exactDuplicate]
                 if p.pixels < best.pixels { tags.append(.lowerResolution) }
-                out.verdicts[p.id] = p.protected ? Verdict(suggestion: .review, tags: tags + p.protectTags)
-                                                 : Verdict(suggestion: .delete, tags: tags)
-                grouped.insert(p.id)
+                return tags
             }
         }
         out.groups.sort { (byID[$0.bestID]?.date ?? .distantPast) > (byID[$1.bestID]?.date ?? .distantPast) }
@@ -365,21 +376,93 @@ enum Analyzer {
         return clusters.map { $0.sorted().map { ids[$0] } }
     }
 
-    /// Higher is better. Every term is roughly 0...1.
-    static func score(_ p: PhotoFeatures) -> Double {
-        var s = 0.0
-        if let a = p.aesthetics { s += Double(a + 1) / 2 * 1.0 }
-        s += min(p.sharpness / 400, 1) * 0.8
-        if let f = p.faceQuality { s += Double(f) * 0.8 }
-        s -= abs(p.brightness - 0.5) * 0.6
-        s -= (p.darkFraction + p.brightFraction) * 0.5
-        return s
+    /// Adds one group. A group is listed only if at least one photo besides the kept one may be deleted;
+    /// otherwise it is counted in skippedGroups and left out, so no listed group ends up with nothing to do.
+    static func add(_ best: PhotoFeatures, rest: [PhotoFeatures], confident: Bool,
+                    to out: inout Analysis, grouped: inout Set<String>, reasons: (PhotoFeatures) -> [Tag]) {
+        grouped.insert(best.id)
+        for p in rest { grouped.insert(p.id) }
+        guard rest.contains(where: { !$0.protected }) else {
+            out.skippedGroups += 1
+            out.verdicts[best.id] = nil
+            for p in rest { out.verdicts[p.id] = nil }
+            return
+        }
+        var keepTags: [Tag] = [best.userKept ? .userPick : .best]
+        if !confident { keepTags.append(.closeCall) }
+        out.verdicts[best.id] = Verdict(suggestion: .keep, tags: keepTags + best.protectTags)
+        for p in rest {
+            let tags = reasons(p) + p.protectTags
+            // protected photos and every photo of a "needs your pick" group wait for you; the rest are ticked
+            out.verdicts[p.id] = Verdict(suggestion: (p.protected || !confident) ? .review : .delete, tags: tags)
+        }
+        out.groups.append(SimilarGroup(id: best.id, members: [best.id] + rest.map { $0.id }, confident: confident))
     }
 
-    static func pickBest(_ members: [PhotoFeatures]) -> PhotoFeatures {
-        // a favourite or edited photo always wins: you already chose it
-        if let fav = members.filter({ $0.isFavorite || $0.isEdited }).max(by: { score($0) < score($1) }) { return fav }
-        return members.max { score($0) < score($1) }!
+    struct Ranking {
+        var best: PhotoFeatures
+        var order: [PhotoFeatures]   // best first
+        var confident: Bool
+    }
+
+    /// Ranks a group twice and compares the two answers.
+    /// Method A (technical): sharpness of the faces or main subject, exposure, face quality, eyes, resolution.
+    /// Method B (judgement): Apple's aesthetics score, which is trained on people's choices, plus face quality and eyes.
+    /// Every value is scaled within the group (worst 0, best 1), so a soft background or a dark scene
+    /// does not count against a photo when the whole group looks like that.
+    /// Confident = both methods pick the same photo and it leads the runner-up clearly.
+    static func rank(_ members: [PhotoFeatures], rules: Rules) -> Ranking {
+        func scaled(_ v: (PhotoFeatures) -> Double?) -> [String: Double] {
+            let vals = members.compactMap { p in v(p).map { (p.id, $0) } }
+            guard let lo = vals.map({ $0.1 }).min(), let hi = vals.map({ $0.1 }).max(), hi - lo > 1e-9 else {
+                return Dictionary(vals.map { ($0.0, 0.5) }, uniquingKeysWith: { a, _ in a })
+            }
+            return Dictionary(vals.map { ($0.0, ($0.1 - lo) / (hi - lo)) }, uniquingKeysWith: { a, _ in a })
+        }
+        let sharp = scaled { log(1 + ($0.subjectSharpness ?? $0.sharpness)) }
+        let expo = scaled { -(abs($0.brightness - 0.5) + $0.darkFraction + $0.brightFraction) }
+        let anyFace = members.contains { $0.faceQuality != nil }
+        let face: [String: Double] = anyFace ? scaled({ Double($0.faceQuality ?? 0) }) : [:]
+        let res = scaled { log(Double(max($0.pixels, 1))) }
+        let aes = scaled { p in p.aesthetics.map { Double($0) } }
+        func eyes(_ p: PhotoFeatures) -> Double {
+            p.facesWithEyes > 0 ? Double(p.eyesClosed) / Double(p.facesWithEyes) : 0
+        }
+
+        var a: [String: Double] = [:], b: [String: Double] = [:]
+        for p in members {
+            let f = face[p.id] ?? 0.5
+            var ta = 1.0 * (sharp[p.id] ?? 0.5) + 0.6 * (expo[p.id] ?? 0.5) + 0.3 * (res[p.id] ?? 0.5) - 1.0 * eyes(p)
+            var wa = 1.9
+            if anyFace { ta += 0.8 * f; wa += 0.8 }
+            if p.isBurstPick { ta += 0.2 }
+            a[p.id] = ta / wa
+            if let s = aes[p.id] {
+                var tb = 1.0 * s - 1.0 * eyes(p)
+                var wb = 1.0
+                if anyFace { tb += 0.4 * f; wb += 0.4 }
+                b[p.id] = tb / wb
+            } else {
+                b[p.id] = a[p.id]      // no aesthetics score: method B falls back to A
+            }
+        }
+        func combined(_ p: PhotoFeatures) -> Double { ((a[p.id] ?? 0) + (b[p.id] ?? 0)) / 2 }
+        var order = members.sorted { combined($0) > combined($1) }
+
+        // a photo you picked, then a favourite or edited photo, always stays
+        if let mine = members.first(where: { $0.userKept }) {
+            order.removeAll { $0.id == mine.id }; order.insert(mine, at: 0)
+            return Ranking(best: mine, order: order, confident: true)
+        }
+        if let fav = order.first(where: { $0.isFavorite || $0.isEdited }) {
+            order.removeAll { $0.id == fav.id }; order.insert(fav, at: 0)
+            return Ranking(best: fav, order: order, confident: true)
+        }
+        let topA = members.max { (a[$0.id] ?? 0) < (a[$1.id] ?? 0) }!
+        let topB = members.max { (b[$0.id] ?? 0) < (b[$1.id] ?? 0) }!
+        let gap = order.count > 1 ? combined(order[0]) - combined(order[1]) : 1
+        let confident = topA.id == topB.id && topA.id == order[0].id && gap >= rules.confidentGap
+        return Ranking(best: order[0], order: order, confident: confident)
     }
 
     static func compare(_ p: PhotoFeatures, to best: PhotoFeatures, rules: Rules, distance: Float?) -> [Tag] {
@@ -387,7 +470,9 @@ enum Analyzer {
         if p.dHash != 0 && p.dHash == best.dHash { t.append(.exactDuplicate) }
         else if let d = distance, d < rules.nearDuplicate { t.append(.nearDuplicate) }
         else { t.append(.burst) }
-        if best.sharpness > 0 && p.sharpness < best.sharpness * rules.blurryRatio { t.append(.blurrier) }
+        let ps = p.subjectSharpness ?? p.sharpness, bs = best.subjectSharpness ?? best.sharpness
+        if bs > 0 && ps < bs * rules.blurryRatio { t.append(.blurrier) }
+        if p.eyesClosed > 0 && best.eyesClosed == 0 { t.append(.closedEyes) }
         let pe = abs(p.brightness - 0.5) + p.darkFraction + p.brightFraction
         let be = abs(best.brightness - 0.5) + best.darkFraction + best.brightFraction
         if pe > be + 0.15 { t.append(.worseExposure) }

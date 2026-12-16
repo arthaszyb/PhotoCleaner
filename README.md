@@ -1,4 +1,4 @@
-# PhotoCleaner (macOS app, v0.2.3)
+# PhotoCleaner (macOS app, v0.2.4)
 
 A native macOS app that analyses your Photos library on your Mac: it groups similar shots, picks the best one in each group, and flags screenshots, receipts, accidental shots and other clutter.
 You tick the photos you want gone; they are deleted only after you confirm (macOS asks again, and deleted photos stay in Recently Deleted for 30 days).
@@ -19,33 +19,47 @@ bash build.sh && open build/PhotoCleaner.app
 The first time you start an analysis, macOS asks for access to Photos. Choose "Allow Full Access".
 
 ## Usage
-1. Pick a range at the top (latest 200 / 500 / 2,000 photos, or all) and start the analysis.
-2. The sidebar lists similar-photo groups and the single-photo rules: screenshots, receipts, temporary info, text photos, too dark, overexposed, very blurry, utility photos, and ID or card numbers. Empty categories are shown greyed out with 0. Screenshots are never grouped as similar photos.
-3. Only the small circle in the top-left corner of a photo ticks or unticks it (red with a checkmark = will be deleted). Clicking a photo just selects it (blue outline).
-4. Press Space to preview the selected photo; Space or Esc closes the preview, ← and → move to the previous or next photo, and you can tick photos from the preview. Double-click also opens it. Red outline = ticked, green outline = best of its group.
-5. The Deleted page records how many photos the app has deleted over time, how much space that freed, how many times you deleted, plus thumbnails and reason tags for each deletion (thumbnails for the latest 3,000 photos; older entries keep count and size only). Photos has no public API for reading Recently Deleted, so the app keeps its own record, which you can clear at any time.
-6. Each similar-photo group has "keep best only" and "keep all" buttons.
-7. "Delete N ticked" at the bottom (or ⌘⌫) asks once in the app, then macOS asks again.
-8. The similarity threshold and time window sliders regroup immediately without re-analysing.
+1. Pick a batch size at the top (200 / 500 / 2,000 photos, or the whole library at once) and press "Start". The newest photos come first.
+2. When you are done with a batch, press "Next batch". It analyses the next, older photos with the same batch size. A batch always ends at a pause in shooting, so a burst is never split between two batches.
+3. To go through the whole library, press "Analyse whole library in batches". It runs in the background (tens of minutes to hours for a large library) and keeps the Mac from sleeping. Afterwards the sidebar lists every batch with its groups, suggested deletions and size; open one, review it, and press "Done with this batch, next" to mark it reviewed and open the next one. Stopping or quitting keeps everything analysed so far, and running it again reuses those results.
+4. Similar photos come in two lists:
+   - "Confident": both ranking methods picked the same photo and it is clearly better. The other photos are ticked.
+   - "Needs your pick": the two methods disagree or the photos are too close to call. Nothing is ticked; press "Keep this one" on the photo you want, and the others in the group are ticked.
+5. A group is listed only if at least one photo in it may be deleted. Groups where every other photo is a favourite, edited or hidden are left out and counted in the status line.
+6. Only the small circle in the top-left corner of a photo ticks or unticks it (red with a checkmark = will be deleted). Clicking a photo just selects it (blue outline).
+7. Press Space to preview the selected photo; Space or Esc closes the preview, ← and → move to the previous or next photo, and you can tick photos from the preview. Double-click also opens it.
+8. The Deleted page records how many photos the app has deleted over time and how much space that freed, with thumbnails and reason tags (thumbnails for the latest 3,000 photos). Photos has no public API for Recently Deleted, so the app keeps its own record.
+9. "Delete N ticked" at the bottom (or ⌘⌫) asks once in the app, then macOS asks again.
+
+## Settings at the bottom
+- **Similarity** (strict to loose): how alike two photos must be to land in one group. It is a limit on the distance between Vision feature prints: about 0.2 means nearly identical, 0.5 (default) the same scene with a small change of angle or expression, 0.8 and above only roughly the same subject.
+- **Burst gap** (default 3 minutes): photos are compared only within a run of shots where each photo is at most this long after the previous one. A longer pause starts a new run. It decides which photos are compared, not which are similar.
+
+Both regroup immediately without re-analysing.
 
 ## Tags
-- Red (reasons to delete): exact duplicate, near duplicate, burst similar, blurrier, worse exposure, worse face, lower score, lower resolution, screenshot, text photo, receipt, temporary info, too dark, overexposed, very blurry
-- Green: best
-- Blue (protected, never pre-ticked): favourite, edited, in an album, hidden
-- Orange (worth a look, never pre-ticked): utility photo
+- Red (reasons to delete, the photo is ticked): exact duplicate, near duplicate, burst similar, blurrier, worse exposure, worse face, closed eyes, lower score, lower resolution, screenshot, text photo, receipt, temporary info, too dark, overexposed, very blurry
+- Same reasons in orange: the photo is not ticked and waits for you (needs your pick, or protected)
+- Green: best, or your pick
+- Blue: favourite, edited, hidden (never pre-ticked); in an album (shown only, does not block ticking, because many apps put photos in albums on their own)
+- Orange: utility photo, needs your pick
 - Purple: contains an ID or card number (suggested action: hide, not delete)
 
 Hover over a tag to see a one-line explanation. All tags and thresholds live in `Sources/Logic.swift`.
 
 ## How decisions are made
-- Similarity: Vision image feature prints (`VNGenerateImageFeaturePrintRequest`), compared only between photos taken within the time window.
-- Best photo: Vision aesthetics score, face capture quality, sharpness and exposure. A favourite or edited photo always wins.
+- Similarity: Vision image feature prints (`VNGenerateImageFeaturePrintRequest`), compared only within a burst run.
+- Best photo, ranked twice within each group, with every value scaled from the worst to the best photo of that group:
+  - Method A (technical): sharpness of the faces, or of the main subject when there are no faces (so a soft background does not count against a photo), exposure, face capture quality, closed eyes, resolution, and the camera's own burst pick.
+  - Method B (judgement): the Vision aesthetics score, plus face quality and closed eyes.
+  - The group is "confident" only when both methods pick the same photo and it leads the runner-up clearly. Near-identical copies are always confident. A favourite, an edited photo or your "Keep this one" choice always wins.
+- Closed eyes: eye height divided by eye width from Vision face landmarks, for faces large enough to judge.
 - Exact duplicates: identical 64-bit difference hash.
 - Clutter: the system screenshot flag, Vision text recognition (Chinese and English), the aesthetics "utility" flag, brightness and sharpness.
 
 ## Large libraries (tens of thousands of photos, hundreds of GB)
 - The first run over the whole library takes a while: each photo needs a ~512 px preview and runs similarity, face, aesthetics and text recognition. You can stop at any time; what was analysed so far is shown.
-- Results are cached on your Mac, so later runs only analyse new or changed photos.
+- Results are cached on your Mac, so later runs only analyse new or changed photos. Each batch reads only its own cached results, so memory stays bounded however large the library is.
 - Local previews and thumbnails are used first. Only when no usable local preview exists is a small preview fetched from iCloud; originals are never downloaded.
 - Regrouping after a slider change runs in the background. Thumbnails stop loading when scrolled off screen, and at most 1,500 stay in memory.
 - Turning off text recognition makes analysis noticeably faster (receipts, temporary info and ID numbers are then not detected).
@@ -54,9 +68,11 @@ Hover over a tag to see a one-line explanation. All tags and thresholds live in 
 All under `~/Library/Application Support/PhotoCleaner/`, never uploaded:
 - `cache.sqlite`: analysis cache. Delete it to analyse everything again.
 - `deleted.json` and `deleted-thumbs/`: the deletion record and its thumbnails. Clear them from the Deleted page.
+- `batches.json`: the whole-library batch list and which batches you have reviewed.
 
 ## Known limitations
-- The default similarity threshold (0.5) is an estimate. Try the latest 200 photos first and move the slider if groups are too loose or too tight.
+- The default similarity (0.5), the closed-eyes ratio (0.18) and the confidence margin (0.08) are estimates, not yet tuned on real libraries.
+- Version 0.2.4 changes the analysis, so the first run after updating analyses every photo again.
 - Photos without a local original (iCloud "Optimize Mac Storage"): the "iCloud previews" switch is on by default and fetches a ~512 px preview for analysis and ~1,600 px for the preview window, never the original. With it off the app makes no network requests, and such photos are skipped except for the screenshot rule.
 - If the Dock still shows the old icon after an update, quit and reopen the app. The icon is generated by `tools/make_icon.py`.
 - Videos and the video part of Live Photos are not analysed.

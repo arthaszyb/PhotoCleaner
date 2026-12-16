@@ -58,7 +58,8 @@ final class PhotoLibrary {
                              pixelWidth: a.pixelWidth, pixelHeight: a.pixelHeight, fileSize: size,
                              isScreenshot: a.mediaSubtypes.contains(.photoScreenshot),
                              isFavorite: a.isFavorite, isEdited: edited,
-                             inUserAlbum: albumIDs.contains(a.localIdentifier), isHidden: a.isHidden)
+                             inUserAlbum: albumIDs.contains(a.localIdentifier), isHidden: a.isHidden,
+                             isBurstPick: a.representsBurst && !a.burstSelectionTypes.intersection([.userPick, .autoPick]).isEmpty)
     }
 
     /// A small preview for analysis. Tries the copy on this Mac first; if there is none and iCloud is allowed,
@@ -124,7 +125,9 @@ enum Vision2 {
 
         let printReq = VNGenerateImageFeaturePrintRequest()
         let faceReq = VNDetectFaceCaptureQualityRequest()
-        var reqs: [VNRequest] = [printReq, faceReq]
+        let marksReq = VNDetectFaceLandmarksRequest()
+        let salReq = VNGenerateAttentionBasedSaliencyImageRequest()
+        var reqs: [VNRequest] = [printReq, faceReq, marksReq, salReq]
         let aesReq = VNCalculateImageAestheticsScoresRequest()
         reqs.append(aesReq)
         let textReq = VNRecognizeTextRequest()
@@ -141,6 +144,32 @@ enum Vision2 {
         if let faces = faceReq.results as? [VNFaceObservation], !faces.isEmpty {
             f.faceCount = faces.count
             f.faceQuality = faces.compactMap { $0.faceCaptureQuality }.max()
+        }
+        // eyes: only faces big enough to judge
+        if let faces = marksReq.results as? [VNFaceObservation] {
+            for face in faces where face.boundingBox.width >= 0.06 {
+                guard let l = face.landmarks?.leftEye, let r = face.landmarks?.rightEye,
+                      let lo = openness(l.normalizedPoints), let ro = openness(r.normalizedPoints) else { continue }
+                f.facesWithEyes += 1
+                if (lo + ro) / 2 < Rules().eyesClosedRatio { f.eyesClosed += 1 }
+            }
+        }
+        // sharpness where it matters: the faces if there are any, else the main subject
+        var region: CGRect?
+        if let faces = faceReq.results as? [VNFaceObservation], !faces.isEmpty {
+            region = faces.map { expand($0.boundingBox, by: 1.6) }.reduce(CGRect.null) { $0.union($1) }
+        } else if let sal = salReq.results?.first as? VNSaliencyImageObservation,
+                  let objs = sal.salientObjects, !objs.isEmpty {
+            region = objs.map { $0.boundingBox }.reduce(CGRect.null) { $0.union($1) }
+        }
+        if let rg = region?.intersection(CGRect(x: 0, y: 0, width: 1, height: 1)), !rg.isNull,
+           rg.width * rg.height < 0.85 {
+            let W = CGFloat(cg.width), H = CGFloat(cg.height)
+            // Vision boxes start at the bottom left; CGImage crops start at the top left
+            let px = CGRect(x: rg.minX * W, y: (1 - rg.maxY) * H, width: rg.width * W, height: rg.height * H).integral
+            if min(px.width, px.height) >= 48, let crop = cg.cropping(to: px), let g = grey(crop, maxSide: 256) {
+                f.subjectSharpness = Metrics.sharpness(g.0, width: g.1, height: g.2)
+            }
         }
         if let a = aesReq.results?.first as? VNImageAestheticsScoresObservation {
             f.aesthetics = a.overallScore
@@ -165,6 +194,17 @@ enum Vision2 {
         }
         if let r = grey(cg, width: 9, height: 8) { f.dHash = Metrics.dHash(r.0) }
         return Result(print: fp, f: f)
+    }
+
+    /// Eye height divided by eye width, from the landmark outline. Open eyes are about 0.3 or more.
+    static func openness(_ pts: [CGPoint]) -> Double? {
+        guard pts.count >= 4, let x0 = pts.map({ $0.x }).min(), let x1 = pts.map({ $0.x }).max(),
+              let y0 = pts.map({ $0.y }).min(), let y1 = pts.map({ $0.y }).max(), x1 - x0 > 0 else { return nil }
+        return Double((y1 - y0) / (x1 - x0))
+    }
+
+    static func expand(_ r: CGRect, by k: CGFloat) -> CGRect {
+        r.insetBy(dx: -r.width * (k - 1) / 2, dy: -r.height * (k - 1) / 2)
     }
 
     static func grey(_ cg: CGImage, maxSide: Int) -> ([UInt8], Int, Int)? {

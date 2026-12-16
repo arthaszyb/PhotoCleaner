@@ -4,20 +4,22 @@ import SwiftUI
 import Vision
 
 enum NavItem: Hashable {
-    case similar
+    case similar        // groups where the app is sure which photo to keep
+    case uncertain      // groups where you pick the keeper
     case junk(Tag)
     case selected
     case deleted
+    case batches        // the whole-library batch run
 }
 
 final class AppModel: ObservableObject {
     // scan settings
-    @Published var limitChoice = 500          // 0 = all
+    @Published var limitChoice = 500          // photos per batch; 0 = the whole library at once
     @Published var allowICloud = true         // small previews only, never the original
     @Published var useOCR = true
     // grouping settings (changing them regroups in the background, no re-scan)
     @Published var distance: Double = 0.5 { didSet { regroup() } }
-    @Published var windowMinutes: Double = 10 { didSet { regroup() } }
+    @Published var windowMinutes: Double = 3 { didSet { regroup() } }
 
     // state
     @Published var authorized: Bool?
@@ -31,6 +33,13 @@ final class AppModel: ObservableObject {
     @Published var section: NavItem? = .similar
     @Published var message: String?
     @Published var busy = false
+    // batches
+    @Published var batchLabel = ""           // which part of the library is on screen
+    @Published var runningAll = false
+    @Published var batchRecords: [BatchRecord] = []
+    @Published var runSize = 0
+    @Published var runMade: Date?
+    @Published var currentBatch: Int?         // number of the whole-library batch on screen, nil = a normal batch
     // review
     @Published var focused: String?           // photo clicked last; Space previews it
     @Published var previewID: String?         // photo shown in the preview window
@@ -40,105 +49,384 @@ final class AppModel: ObservableObject {
 
     let cache = AnalysisCache()
     let log = DeletionLog()
+    let batchStore = BatchStore()
 
     private var prints: [String: VNFeaturePrintObservation] = [:]
     private var assets: [String: PHAsset] = [:]
     private var order: [String] = []
     private var skipped = 0
+    private var userKept = Set<String>()       // photos you chose with "keep this one"
+    private var library: [PHAsset] = []        // the whole library, newest first
+    private var libraryIndex: [String: Int] = [:]
+    private var albumIDs = Set<String>()
+    private var nextStartID: String?           // first photo of the next normal batch
+    private var activity: NSObjectProtocol?
     private let stopFlag = AtomicFlag()
     private let groupQueue = DispatchQueue(label: "photocleaner.group", qos: .userInitiated)
     private let latestGroup = AtomicCounter()
 
+    init() {
+        if let saved = batchStore.load() {
+            batchRecords = saved.batches.map { r in
+                var r = r
+                if r.state == .working { r.state = .stopped }
+                return r
+            }
+            runSize = saved.size
+            runMade = saved.made
+        }
+    }
+
     var selectedBytes: Int64 { selected.reduce(0) { $0 + (features[$1]?.fileSize ?? 0) } }
     var selectedProtected: Int { selected.filter { features[$0]?.protected == true }.count }
+    var selectedInAlbum: Int { selected.filter { features[$0]?.inUserAlbum == true }.count }
+    var confidentGroups: [SimilarGroup] { analysis.groups.filter { $0.confident } }
+    var uncertainGroups: [SimilarGroup] { analysis.groups.filter { !$0.confident } }
 
     func asset(_ id: String) -> PHAsset? { assets[id] }
     func verdict(_ id: String) -> Verdict? { analysis.verdicts[id] }
 
-    // MARK: scan
+    // MARK: batches
 
-    func start() {
-        guard !scanning else { return }
+    /// The next batch: as many photos as you chose, extended to the next pause in shooting so a burst is never cut in two.
+    static func range(in lib: [PHAsset], from start: Int, size: Int, gap: Double) -> Range<Int> {
+        let n = lib.count
+        guard start < n else { return n..<n }
+        if size <= 0 { return start..<n }
+        var end = min(start + size, n)
+        let cap = min(n, start + size + size / 2)
+        while end < cap, let a = lib[end - 1].creationDate, let b = lib[end].creationDate,
+              a.timeIntervalSince(b) <= gap {
+            end += 1
+        }
+        return start..<end
+    }
+
+    var canGoNext: Bool {
+        guard !scanning else { return false }
+        if let c = currentBatch { return batchRecords.contains { $0.number > c } }
+        return nextStartID != nil
+    }
+
+    var remainingAfterBatch: Int {
+        guard let id = nextStartID, let i = libraryIndex[id] else { return 0 }
+        return library.count - i
+    }
+
+    private func setLibrary(_ list: [PHAsset], albums: Set<String>) {
+        library = list
+        albumIDs = albums
+        var idx = [String: Int](minimumCapacity: list.count)
+        for (i, a) in list.enumerated() { idx[a.localIdentifier] = i }
+        libraryIndex = idx
+    }
+
+    /// Authorises, reads the list of photos (not the photos themselves) and then runs `then` on the main thread.
+    private func withLibrary(reload: Bool, then: @escaping () -> Void) {
         Task { @MainActor in
             let ok = await PhotoLibrary.authorize()
             self.authorized = ok
             guard ok else { self.status = LibraryError.notAuthorized.errorDescription!; return }
-            self.scan()
+            if !reload && !self.library.isEmpty { then(); return }
+            self.status = "正在读取图库……"
+            DispatchQueue.global(qos: .userInitiated).async {
+                let list = PhotoLibrary.fetchAssets(limit: nil)
+                let albums = PhotoLibrary.idsInUserAlbums()
+                DispatchQueue.main.async {
+                    self.setLibrary(list, albums: albums)
+                    then()
+                }
+            }
         }
+    }
+
+    private func label(_ r: Range<Int>, number: Int?) -> String {
+        guard !r.isEmpty else { return "" }
+        let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .none
+        let newest = library[r.lowerBound].creationDate.map { f.string(from: $0) } ?? "?"
+        let oldest = library[r.upperBound - 1].creationDate.map { f.string(from: $0) } ?? "?"
+        var s = number.map { "第 \($0) 批：" } ?? ""
+        s += "第 \(r.lowerBound + 1)–\(r.upperBound) 张（共 \(library.count) 张），\(oldest) 至 \(newest)"
+        return s
+    }
+
+    // MARK: scan
+
+    /// Analyses the newest batch.
+    func start() {
+        guard !scanning else { return }
+        withLibrary(reload: true) {
+            self.currentBatch = nil
+            self.scan(AppModel.range(in: self.library, from: 0, size: self.limitChoice, gap: self.windowMinutes * 60), number: nil)
+        }
+    }
+
+    /// The next batch of the same size, after the photos on screen.
+    func nextBatch() {
+        guard !scanning else { return }
+        if let c = currentBatch {
+            if let next = batchRecords.first(where: { $0.number > c }) { openBatch(next.number) }
+            return
+        }
+        guard let id = nextStartID, let i = libraryIndex[id] else { return }
+        scan(AppModel.range(in: library, from: i, size: limitChoice, gap: windowMinutes * 60), number: nil)
     }
 
     /// Stops a running scan. What was analysed so far is shown and stays in the cache.
     func stop() { stopFlag.set(true) }
 
-    private func scan() {
+    private func beginBusyWork() {
+        // long runs: keep the Mac from going to sleep while the screen is off
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
+                                                             reason: "Analysing the photo library")
+        }
+    }
+
+    private func endBusyWork() {
+        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+    }
+
+    private func scan(_ r: Range<Int>, number: Int?) {
+        guard !r.isEmpty else { status = "没有更多照片了。"; return }
+        let list = Array(library[r])
+        nextStartID = r.upperBound < library.count ? library[r.upperBound].localIdentifier : nil
+        batchLabel = label(r, number: number)
         scanning = true; progress = 0; selected = []; analysis = Analysis(); features = [:]
         focused = nil; previewID = nil
-        status = "正在读取图库……"
+        section = .similar
+        status = "正在分析……"
         stopFlag.set(false)
-        let limit = limitChoice == 0 ? nil : limitChoice
-        let icloud = allowICloud
-        let ocr = useOCR
-        let cache = self.cache
-        let stopFlag = self.stopFlag
+        beginBusyWork()
+        let albums = albumIDs, icloud = allowICloud, ocr = useOCR, cache = self.cache, stopFlag = self.stopFlag
+        let total = list.count
+        let began = Date()
         DispatchQueue.global(qos: .userInitiated).async {
-            let list = PhotoLibrary.fetchAssets(limit: limit)
-            let albums = PhotoLibrary.idsInUserAlbums()
-            let cached = cache.loadAll()
-            let box = ScanBox()
-            let total = list.count
-            let batch = 64
-            var start = 0
-            let began = Date()
-            while start < total && !stopFlag.get() {
-                let chunk = Array(list[start..<min(start + batch, total)])
-                DispatchQueue.concurrentPerform(iterations: chunk.count) { i in
-                    autoreleasepool {
-                        let a = chunk[i]
-                        var base = PhotoLibrary.baseFeatures(a, albumIDs: albums)
-                        let mod = a.modificationDate?.timeIntervalSince1970 ?? 0
-                        if let e = cached[a.localIdentifier], e.mod == mod,
-                           let hit = AnalysisCache.decode(e),
-                           hit.0.analysed, hit.1 != nil, hit.0.ocrDone || !ocr {
-                            hit.0.apply(to: &base)
-                            box.add(base, hit.1, fromCache: true)
-                        } else if let cg = PhotoLibrary.image(for: a, side: 512, allowICloud: icloud) {
-                            let r = Vision2.analyse(base, image: cg, wantText: ocr)
-                            box.add(r.f, r.print, fromCache: false)
-                            box.row(AnalysisCache.Row(id: a.localIdentifier, mod: mod,
-                                                      part: VisionPart(r.f, ocrDone: ocr), print: r.print))
-                        } else {
-                            box.add(base, nil, fromCache: false)   // no preview: not cached, tried again next time
-                        }
-                    }
-                }
-                cache.save(box.takeRows())
-                start += batch
-                let done = box.count, hits = box.hits
-                let fresh = done - hits
+            let res = AppModel.analyse(list, albums: albums, cache: cache, icloud: icloud, ocr: ocr, stop: stopFlag) { done, hits in
                 let secs = Date().timeIntervalSince(began)
                 DispatchQueue.main.async {
                     self.progress = Double(done) / Double(max(total, 1))
                     var s = "正在分析 \(done) / \(total) 张"
                     if hits > 0 { s += "（\(hits) 张用上次的结果）" }
-                    if fresh > 50 && done < total {
-                        let left = Double(total - done) * secs / Double(max(done, 1))
-                        s += "，约剩 \(AppModel.duration(left))"
+                    if done - hits > 50 && done < total {
+                        s += "，约剩 \(AppModel.duration(Double(total - done) * secs / Double(max(done, 1))))"
                     }
                     self.status = s + "……"
                 }
             }
-            let snapshot = box.snapshot()
             let stopped = stopFlag.get()
             DispatchQueue.main.async {
                 self.assets = Dictionary(list.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
-                self.order = list.map { $0.localIdentifier }.filter { snapshot.feats[$0] != nil }
-                self.features = snapshot.feats
-                self.prints = snapshot.prints
-                self.skipped = snapshot.feats.values.filter { !$0.analysed }.count
+                self.order = list.map { $0.localIdentifier }.filter { res.feats[$0] != nil }
+                self.features = res.feats
+                self.prints = res.prints
+                self.skipped = res.feats.values.filter { !$0.analysed }.count
                 self.scanning = false
+                self.endBusyWork()
                 self.regroup(preselect: true, note: stopped ? "已停止。" : "")
             }
         }
+    }
+
+    /// Analyses a list of photos: cached results where the photo has not changed, Vision for the rest.
+    /// Runs on a background thread. progress(done, cacheHits) is called after every chunk.
+    static func analyse(_ list: [PHAsset], albums: Set<String>, cache: AnalysisCache, icloud: Bool, ocr: Bool,
+                        stop: AtomicFlag, progress: (Int, Int) -> Void)
+        -> (feats: [String: PhotoFeatures], prints: [String: VNFeaturePrintObservation]) {
+        let meta = cache.loadMeta(ids: list.map { $0.localIdentifier })
+        let box = ScanBox()
+        let chunkSize = 64
+        var start = 0
+        while start < list.count && !stop.get() {
+            let chunk = Array(list[start..<min(start + chunkSize, list.count)])
+            DispatchQueue.concurrentPerform(iterations: chunk.count) { i in
+                autoreleasepool {
+                    let a = chunk[i]
+                    var base = PhotoLibrary.baseFeatures(a, albumIDs: albums)
+                    let mod = a.modificationDate?.timeIntervalSince1970 ?? 0
+                    if let e = meta[a.localIdentifier], e.mod == mod, e.hasPrint,
+                       let part = AnalysisCache.decodePart(e.part), part.analysed, part.ocrDone || !ocr {
+                        part.apply(to: &base)
+                        box.add(base, nil, fromCache: true)
+                    } else if let cg = PhotoLibrary.image(for: a, side: 512, allowICloud: icloud) {
+                        let r = Vision2.analyse(base, image: cg, wantText: ocr)
+                        box.add(r.f, r.print, fromCache: false)
+                        box.row(AnalysisCache.Row(id: a.localIdentifier, mod: mod,
+                                                  part: VisionPart(r.f, ocrDone: ocr), print: r.print))
+                    } else {
+                        box.add(base, nil, fromCache: false)   // no preview: not cached, tried again next time
+                    }
+                }
+            }
+            cache.save(box.takeRows())
+            start += chunkSize
+            progress(box.count, box.hitCount)
+        }
+        // feature prints of the cached photos, read once for this batch only
+        var snap = box.snapshot()
+        for (id, d) in cache.loadPrints(ids: box.hitIDs()) where snap.prints[id] == nil {
+            if let p = AnalysisCache.decodePrint(d) { snap.prints[id] = p }
+        }
+        return snap
+    }
+
+    // MARK: whole library in batches
+
+    /// Analyses the whole library batch by batch in the background. Each batch gets a summary you can open later.
+    /// Stopping keeps everything analysed so far; running it again reuses those results and is quick.
+    func runWholeLibrary() {
+        guard !scanning else { return }
+        withLibrary(reload: true) { self.startWholeRun() }
+    }
+
+    private func startWholeRun() {
+        let size = limitChoice == 0 ? 2000 : limitChoice
+        let gap = windowMinutes * 60
+        // the same batches as last time keep their "reviewed" mark
+        let old = Dictionary(batchRecords.map { ($0.firstID, $0) }, uniquingKeysWith: { a, _ in a })
+        var ranges: [Range<Int>] = []
+        var i = 0
+        while i < library.count {
+            let r = AppModel.range(in: library, from: i, size: size, gap: gap)
+            ranges.append(r); i = r.upperBound
+        }
+        guard !ranges.isEmpty else { status = "图库里没有照片。"; return }
+        batchRecords = ranges.enumerated().map { (k, r) -> BatchRecord in
+            var rec = BatchRecord(number: k + 1, firstID: library[r.lowerBound].localIdentifier,
+                                  lastID: library[r.upperBound - 1].localIdentifier,
+                                  newest: library[r.lowerBound].creationDate,
+                                  oldest: library[r.upperBound - 1].creationDate, count: r.count)
+            if let o = old[rec.firstID], o.lastID == rec.lastID, o.state == .reviewed { rec.state = .reviewed }
+            return rec
+        }
+        runSize = size
+        runMade = Date()
+        saveRun()
+        currentBatch = nil
+        section = .batches
+        scanning = true; runningAll = true; progress = 0
+        stopFlag.set(false)
+        beginBusyWork()
+
+        let lists = ranges.map { Array(library[$0]) }
+        let albums = albumIDs, icloud = allowICloud, ocr = useOCR, cache = self.cache, stopFlag = self.stopFlag
+        var rules = Rules()
+        rules.distance = Float(distance)
+        rules.windowSeconds = gap
+        let total = library.count
+        let began = Date()
+        DispatchQueue.global(qos: .userInitiated).async {
+            var doneBefore = 0
+            for (k, list) in lists.enumerated() {
+                if stopFlag.get() { break }
+                DispatchQueue.main.async { self.setRecord(k) { if $0.state != .reviewed { $0.state = .working } } }
+                let r = AppModel.analyse(list, albums: albums, cache: cache, icloud: icloud, ocr: ocr, stop: stopFlag) { done, _ in
+                    let all = doneBefore + done
+                    let secs = Date().timeIntervalSince(began)
+                    DispatchQueue.main.async {
+                        self.progress = Double(all) / Double(max(total, 1))
+                        var s = "整库分析：第 \(k + 1) / \(lists.count) 批，已完成 \(all) / \(total) 张"
+                        if all > 200 && all < total {
+                            s += "，约剩 \(AppModel.duration(Double(total - all) * secs / Double(max(all, 1))))"
+                        }
+                        self.status = s + "……"
+                    }
+                }
+                let stoppedHere = stopFlag.get() && r.feats.count < list.count
+                let a = Analyzer.run(list.compactMap { r.feats[$0.localIdentifier] }, rules: rules) { x, y in
+                    AppModel.distance(r.prints, x, y)
+                }
+                let suggested = a.verdicts.filter { $0.value.suggestion == .delete }.map { $0.key }
+                let bytes = suggested.reduce(Int64(0)) { $0 + (r.feats[$1]?.fileSize ?? 0) }
+                DispatchQueue.main.async {
+                    self.setRecord(k) { rec in
+                        rec.groups = a.groups.count
+                        rec.needsPick = a.groups.filter { !$0.confident }.count
+                        rec.suggested = suggested.count
+                        rec.suggestedBytes = bytes
+                        rec.junk = a.junk.values.reduce(0) { $0 + $1.count }
+                        if rec.state != .reviewed { rec.state = stoppedHere ? .stopped : .ready }
+                    }
+                    self.saveRun()
+                }
+                doneBefore += list.count
+            }
+            let stopped = stopFlag.get()
+            DispatchQueue.main.async {
+                self.scanning = false
+                self.runningAll = false
+                self.endBusyWork()
+                for k in self.batchRecords.indices where self.batchRecords[k].state == .waiting || self.batchRecords[k].state == .working {
+                    self.batchRecords[k].state = .stopped
+                }
+                self.saveRun()
+                let ready = self.batchRecords.filter { $0.state == .ready || $0.state == .reviewed }.count
+                let n = self.batchRecords.reduce(0) { $0 + $1.suggested }
+                let bytes = self.batchRecords.reduce(Int64(0)) { $0 + $1.suggestedBytes }
+                self.status = (stopped ? "已停止。" : "整库分析完成。")
+                    + "\(ready) / \(self.batchRecords.count) 批已分析，共建议删除 \(n) 张，约 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))。在左边“整库分批”里逐批查看。"
+            }
+        }
+    }
+
+    private func setRecord(_ k: Int, _ change: (inout BatchRecord) -> Void) {
+        guard batchRecords.indices.contains(k) else { return }
+        change(&batchRecords[k])
+    }
+
+    private func saveRun() {
+        batchStore.save(BatchStore.Saved(size: runSize, made: runMade ?? Date(), batches: batchRecords))
+    }
+
+    /// Opens one batch of the whole-library run. Its photos were analysed already, so this is quick.
+    func openBatch(_ number: Int) {
+        guard !scanning, let rec = batchRecords.first(where: { $0.number == number }) else { return }
+        withLibrary(reload: false) {
+            var r: Range<Int>?
+            if let a = self.libraryIndex[rec.firstID], let b = self.libraryIndex[rec.lastID], a <= b {
+                r = a..<(b + 1)
+            } else if let newest = rec.newest, let oldest = rec.oldest {
+                // first or last photo was deleted since: find the batch by its dates
+                let idx = self.library.indices.filter { i in
+                    guard let d = self.library[i].creationDate else { return false }
+                    return d <= newest && d >= oldest
+                }
+                if let lo = idx.first, let hi = idx.last { r = lo..<(hi + 1) }
+            }
+            guard let range = r else { self.status = "第 \(number) 批的照片已经不在图库里了。"; return }
+            self.currentBatch = number
+            self.scan(range, number: number)
+        }
+    }
+
+    func markReviewed(_ number: Int, _ done: Bool = true) {
+        guard let k = batchRecords.firstIndex(where: { $0.number == number }) else { return }
+        batchRecords[k].state = done ? .reviewed : .ready
+        saveRun()
+    }
+
+    /// "Done with this batch": marks it reviewed and opens the next batch you have not reviewed.
+    func finishBatch() {
+        guard let c = currentBatch else { return }
+        markReviewed(c)
+        if let next = batchRecords.first(where: { $0.number > c && $0.state != .reviewed }) {
+            openBatch(next.number)
+        } else {
+            section = .batches
+            status = "后面没有没看过的批次了。"
+        }
+    }
+
+    func clearRun() {
+        batchRecords = []; runMade = nil; runSize = 0; currentBatch = nil
+        batchStore.clear()
+    }
+
+    static func distance(_ prints: [String: VNFeaturePrintObservation], _ a: String, _ b: String) -> Float? {
+        guard let pa = prints[a], let pb = prints[b] else { return nil }
+        var d: Float = 0
+        do { try pa.computeDistance(&d, to: pb) } catch { return nil }
+        return d
     }
 
     static func duration(_ s: Double) -> String {
@@ -155,18 +443,18 @@ final class AppModel: ObservableObject {
         rules.distance = Float(distance)
         rules.windowSeconds = windowMinutes * 60
         let prints = self.prints
-        let list = order.compactMap { features[$0] }
+        let kept = userKept
+        let list = order.compactMap { id -> PhotoFeatures? in
+            guard var f = features[id] else { return nil }
+            f.userKept = kept.contains(id)
+            return f
+        }
         let token = latestGroup.next()
         let latest = latestGroup
         grouping = true
         groupQueue.asyncAfter(deadline: .now() + (preselect ? 0 : 0.3)) { [weak self] in
             guard latest.get() == token else { return }      // a newer slider value is waiting
-            let result = Analyzer.run(list, rules: rules) { a, b in
-                guard let pa = prints[a], let pb = prints[b] else { return nil }
-                var d: Float = 0
-                do { try pa.computeDistance(&d, to: pb) } catch { return nil }
-                return d
-            }
+            let result = Analyzer.run(list, rules: rules) { a, b in AppModel.distance(prints, a, b) }
             DispatchQueue.main.async {
                 guard let self, latest.get() == token else { return }
                 self.apply(result, preselect: preselect, note: note)
@@ -184,7 +472,9 @@ final class AppModel: ObservableObject {
         }
         let n = result.verdicts.values.filter { $0.suggestion == .delete }.count
         let junk = result.junk.values.reduce(0) { $0 + $1.count }
-        var s = note + "分析了 \(features.count - skipped) 张：\(result.groups.count) 组相似照片，\(junk) 张命中单张规则，建议删除 \(n) 张。"
+        let sure = result.groups.filter { $0.confident }.count
+        var s = note + "分析了 \(features.count - skipped) 张：\(sure) 组有把握，\(result.groups.count - sure) 组需要你挑，\(junk) 张命中单张规则，预先勾选 \(n) 张。"
+        if result.skippedGroups > 0 { s += " 另有 \(result.skippedGroups) 组相似照片都是收藏、编辑过或隐藏的，没有列出。" }
         if skipped > 0 {
             s += " \(skipped) 张没取到预览，只按截图标记判断"
             s += allowICloud ? "。" : "（可以打开“iCloud 小图”再分析）。"
@@ -200,7 +490,18 @@ final class AppModel: ObservableObject {
 
     func setGroup(_ g: SimilarGroup, keepBestOnly: Bool) {
         for id in g.members { selected.remove(id) }
-        if keepBestOnly { for id in g.members.dropFirst() { selected.insert(id) } }
+        if keepBestOnly { for id in g.members.dropFirst() where features[id]?.protected != true { selected.insert(id) } }
+    }
+
+    /// "Keep this one": it becomes the kept photo of its group, the others are ticked
+    /// (favourites, edited and hidden photos stay unticked), and the group counts as decided.
+    func setKeeper(_ id: String, in g: SimilarGroup) {
+        userKept.subtract(g.members)
+        userKept.insert(id)
+        for m in g.members {
+            if m == id { selected.remove(m) } else if features[m]?.protected != true { selected.insert(m) }
+        }
+        regroup()
     }
 
     // MARK: delete / hide
@@ -280,7 +581,11 @@ final class AppModel: ObservableObject {
             features[id] = nil; prints[id] = nil; assets[id] = nil
         }
         selected.subtract(gone)
+        userKept.subtract(gone)
         order.removeAll { gone.contains($0) }
+        if !library.isEmpty {
+            setLibrary(library.filter { !gone.contains($0.localIdentifier) }, albums: albumIDs)
+        }
         regroup()
     }
 
@@ -296,10 +601,11 @@ final class AppModel: ObservableObject {
     /// Photos in the order they are shown on the right, for ← / → and the preview.
     var visibleIDs: [String] {
         switch section ?? .similar {
-        case .similar: return analysis.groups.flatMap { $0.members }
+        case .similar: return confidentGroups.flatMap { $0.members }
+        case .uncertain: return uncertainGroups.flatMap { $0.members }
         case .junk(let t): return analysis.junk[t] ?? []
         case .selected: return selectedSorted
-        case .deleted: return []
+        case .deleted, .batches: return []
         }
     }
 
@@ -354,13 +660,16 @@ final class ScanBox {
     private var prints = [String: VNFeaturePrintObservation]()
     private var rows = [AnalysisCache.Row]()
     private var cacheHits = 0
+    private var hits = [String]()
 
     func add(_ f: PhotoFeatures, _ p: VNFeaturePrintObservation?, fromCache: Bool) {
         lock.lock(); defer { lock.unlock() }
         feats[f.id] = f
         if let p { prints[f.id] = p }
-        if fromCache { cacheHits += 1 }
+        if fromCache { cacheHits += 1; hits.append(f.id) }
     }
+
+    func hitIDs() -> [String] { lock.lock(); defer { lock.unlock() }; return hits }
 
     func row(_ r: AnalysisCache.Row) { lock.lock(); rows.append(r); lock.unlock() }
 
@@ -371,7 +680,7 @@ final class ScanBox {
     }
 
     var count: Int { lock.lock(); defer { lock.unlock() }; return feats.count }
-    var hits: Int { lock.lock(); defer { lock.unlock() }; return cacheHits }
+    var hitCount: Int { lock.lock(); defer { lock.unlock() }; return cacheHits }
 
     func snapshot() -> (feats: [String: PhotoFeatures], prints: [String: VNFeaturePrintObservation]) {
         lock.lock(); defer { lock.unlock() }

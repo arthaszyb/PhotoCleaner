@@ -1,13 +1,13 @@
 #!/bin/bash
-# Builds 照片清理.app from the Swift sources. Needs Xcode or the Command Line Tools (xcode-select --install).
+# Builds PhotoCleaner.app from the Swift sources. Needs Xcode or the Command Line Tools (xcode-select --install).
 set -euo pipefail
 cd "$(dirname "$0")"
-APP="build/照片清理.app"
+APP="build/PhotoCleaner.app"
 ARCH="$(uname -m)"
 MIN_MACOS="15.0"
 
 if ! xcrun --find swiftc >/dev/null 2>&1; then
-  echo "没找到 Swift 编译器。请先运行：xcode-select --install，装好后再运行 bash build.sh"
+  echo "Swift compiler not found. Run: xcode-select --install, then run bash build.sh again."
   exit 1
 fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
@@ -24,10 +24,10 @@ if ! xcrun swiftc -O -swift-version 5 -parse-as-library \
 fi
 if [ ! -x "$APP/Contents/MacOS/PhotoCleaner" ]; then
   echo
-  echo "编译失败，App 没有生成。完整输出已保存在：$(pwd)/$LOG"
+  echo "Build failed; the app was not created. Full output: $(pwd)/$LOG"
   if grep -q "plugin for module" "$LOG"; then
-    echo "提示：命令行工具缺少 SwiftUI 的宏插件。装完整的 Xcode（App Store）后运行"
-    echo "      sudo xcode-select -s /Applications/Xcode.app 再重试，也能绕开这个问题。"
+    echo "Hint: the Command Line Tools lack the SwiftUI macro plugin. Installing full Xcode and running"
+    echo "      sudo xcode-select -s /Applications/Xcode.app also avoids this."
   fi
   exit 1
 fi
@@ -37,5 +37,5 @@ touch "$APP"    # so Finder and the Dock pick up the new icon
 # ad-hoc signature so macOS can remember the Photos permission for this app
 codesign --force --deep --sign - "$APP"
 echo
-echo "完成：$(pwd)/$APP"
-echo "打开：open \"$APP\""
+echo "Done: $(pwd)/$APP"
+echo "Open: open \"$APP\""

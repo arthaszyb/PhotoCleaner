@@ -1,60 +1,62 @@
-# 照片清理（Mac App，v0.2.3）
+# PhotoCleaner (macOS app, v0.2.3)
 
-一个原生 Mac App：分析“照片”图库，把相似照片分组、挑出最好的一张，找出截图、票据、误拍等杂图。
-每张照片都可以自己勾选，勾选的照片在你确认后删除（macOS 会再确认一次，删掉的照片在“最近删除”里保留 30 天）。
-分析全部在这台 Mac 上完成，不上传任何照片。
+A native macOS app that analyses your Photos library on your Mac: it groups similar shots, picks the best one in each group, and flags screenshots, receipts, accidental shots and other clutter.
+You tick the photos you want gone; they are deleted only after you confirm (macOS asks again, and deleted photos stay in Recently Deleted for 30 days).
+All analysis runs on your Mac. No photo is uploaded.
 
-## 构建（一次）
-需要 macOS 15 或更新版本，以及 Xcode 或 Xcode 命令行工具。
+> The app's user interface is currently in Chinese.
+
+## Build
+Requires macOS 15 or later and Xcode or the Xcode Command Line Tools.
 
 ```bash
-xcode-select --install          # 已经装过会提示已安装，跳过即可
-cd ~/Downloads/PhotoCleanerApp
-bash build.sh && open "build/照片清理.app"
+xcode-select --install          # skip if already installed
+git clone https://github.com/arthaszyb/PhotoCleaner.git
+cd PhotoCleaner
+bash build.sh && open build/PhotoCleaner.app
 ```
 
-第一次点“开始分析”时，macOS 会问是否允许“照片清理”访问照片，请选“允许完全访问”。
+The first time you start an analysis, macOS asks for access to Photos. Choose "Allow Full Access".
 
-## 怎么用
-1. 顶部选范围（最近 200 / 500 / 2000 张或全部），点“开始分析”。
-2. 左边按类别看：相似照片，以及“单张规则”下的截图、票据、临时信息、文字照、过暗、过曝、严重模糊、工具类照片、含证件/卡号。没有照片的类别显示为灰色、数量 0。截图不参与相似分组，都放在“截图”里。
-3. 只有每张照片左上角的小圆圈能勾选或取消（红色带勾 = 会被删除）。单击照片只是选中它（蓝框），不会改变勾选。
-4. 选中一张后按空格预览，再按空格或 Esc 关闭；预览里用 ← → 看上一张、下一张，也能在预览里勾选。双击照片也能打开预览。红框 = 已勾选，绿框 = 这一组的最佳。
-5. 左边“已删除”记着这个 App 累计删了多少张、释放了多少空间、删了几次，以及每次删除的缩略图和原因标签（最近 3000 张留缩略图，更早的只留数量和大小）。“照片”没有公开读取“最近删除”的接口，所以这份记录是 App 自己存的，可以随时清空。
-6. 相似照片每组有“只留最佳”和“全部保留”两个按钮。
-7. 底部点“删除勾选的 N 张”（或 ⌘⌫）：App 先确认一次，macOS 再确认一次。
-8. 底部的“相似阈值”和“时间窗口”调了立即重新分组，不用重新分析。
+## Usage
+1. Pick a range at the top (latest 200 / 500 / 2,000 photos, or all) and start the analysis.
+2. The sidebar lists similar-photo groups and the single-photo rules: screenshots, receipts, temporary info, text photos, too dark, overexposed, very blurry, utility photos, and ID or card numbers. Empty categories are shown greyed out with 0. Screenshots are never grouped as similar photos.
+3. Only the small circle in the top-left corner of a photo ticks or unticks it (red with a checkmark = will be deleted). Clicking a photo just selects it (blue outline).
+4. Press Space to preview the selected photo; Space or Esc closes the preview, ← and → move to the previous or next photo, and you can tick photos from the preview. Double-click also opens it. Red outline = ticked, green outline = best of its group.
+5. The Deleted page records how many photos the app has deleted over time, how much space that freed, how many times you deleted, plus thumbnails and reason tags for each deletion (thumbnails for the latest 3,000 photos; older entries keep count and size only). Photos has no public API for reading Recently Deleted, so the app keeps its own record, which you can clear at any time.
+6. Each similar-photo group has "keep best only" and "keep all" buttons.
+7. "Delete N ticked" at the bottom (or ⌘⌫) asks once in the app, then macOS asks again.
+8. The similarity threshold and time window sliders regroup immediately without re-analysing.
 
-## 标签
-- 红色（建议删除的原因）：完全重复、近乎相同、连拍相似、更模糊、曝光较差、人脸较差、评分较低、分辨率较低、截图、文字照、票据、临时信息、过暗、过曝、严重模糊
-- 绿色：最佳
-- 蓝色（受保护，默认不勾选）：收藏、已编辑、在相册、已隐藏
-- 橙色（建议看一眼，默认不勾选）：工具类照片
-- 紫色：含证件/卡号（建议移到“已隐藏”，不建议删除）
+## Tags
+- Red (reasons to delete): exact duplicate, near duplicate, burst similar, blurrier, worse exposure, worse face, lower score, lower resolution, screenshot, text photo, receipt, temporary info, too dark, overexposed, very blurry
+- Green: best
+- Blue (protected, never pre-ticked): favourite, edited, in an album, hidden
+- Orange (worth a look, never pre-ticked): utility photo
+- Purple: contains an ID or card number (suggested action: hide, not delete)
 
-鼠标停在标签上会显示一句说明。所有标签和阈值都在 `Sources/Logic.swift` 里。
+Hover over a tag to see a one-line explanation. All tags and thresholds live in `Sources/Logic.swift`.
 
-## 判断依据
-- 相似度：Vision 图像特征（VNGenerateImageFeaturePrintRequest），只比较时间窗口内拍的照片。
-- 选最佳：Vision 美学评分、人脸质量、清晰度、曝光；收藏或编辑过的照片总是优先保留。
-- 完全重复：64 位差异哈希相同。
-- 杂图：系统截图标记、Vision 文字识别（中英文）、美学评分里的“工具类照片”、亮度和清晰度。
+## How decisions are made
+- Similarity: Vision image feature prints (`VNGenerateImageFeaturePrintRequest`), compared only between photos taken within the time window.
+- Best photo: Vision aesthetics score, face capture quality, sharpness and exposure. A favourite or edited photo always wins.
+- Exact duplicates: identical 64-bit difference hash.
+- Clutter: the system screenshot flag, Vision text recognition (Chinese and English), the aesthetics "utility" flag, brightness and sharpness.
 
-## 大图库（几万张、几百 GB）
-- 第一次选“全部照片”会比较久：每张照片要取一张约 512 像素的小图，跑相似度、人脸、美学和文字识别。可以随时点“停止”，已分析的部分会显示出来。
-- 分析结果存在本机缓存里，下次只分析新增或改过的照片，其余直接读缓存，通常几十秒内完成。
-- 优先用本机已有的预览和缩略图，只有本机没有可用预览时才从 iCloud 取小图，不下载原片。
-- 拖动阈值滑块时在后台重新分组，界面不卡；缩略图滑出屏幕就取消加载，内存里最多留 1500 张缩略图。
-- 不想要文字识别可以关掉顶部“识别文字”，速度会快不少（票据、临时信息、证件号就识别不到了）。
+## Large libraries (tens of thousands of photos, hundreds of GB)
+- The first run over the whole library takes a while: each photo needs a ~512 px preview and runs similarity, face, aesthetics and text recognition. You can stop at any time; what was analysed so far is shown.
+- Results are cached on your Mac, so later runs only analyse new or changed photos.
+- Local previews and thumbnails are used first. Only when no usable local preview exists is a small preview fetched from iCloud; originals are never downloaded.
+- Regrouping after a slider change runs in the background. Thumbnails stop loading when scrolled off screen, and at most 1,500 stay in memory.
+- Turning off text recognition makes analysis noticeably faster (receipts, temporary info and ID numbers are then not detected).
 
-## 本机文件
-都在 `~/Library/Application Support/PhotoCleaner/`，不上传：
-- `cache.sqlite`：分析缓存。删掉它，下次就全部重新分析。
-- `deleted.json` 和 `deleted-thumbs/`：删除记录和缩略图。在“已删除”页可以清空。
+## Local files
+All under `~/Library/Application Support/PhotoCleaner/`, never uploaded:
+- `cache.sqlite`: analysis cache. Delete it to analyse everything again.
+- `deleted.json` and `deleted-thumbs/`: the deletion record and its thumbnails. Clear them from the Deleted page.
 
-## 已知限制
-- 这一版在云端写成，云端没有 Mac，编译要在你的 Mac 上做。`bash build.sh` 如果报错，把终端输出整段发给我。
-- 相似阈值的默认值 0.5 是估计值，第一次请用“最近 200 张”试，觉得分组太松或太紧就拖动滑块。
-- 本机没有原图的照片（开了 iCloud“优化 Mac 储存空间”）：顶部“iCloud 小图”默认打开，先用本机已有的预览，没有时让“照片”从你自己的 iCloud 取一张约 512 像素的小图来分析，预览窗口取约 1600 像素，都不下载原片。关掉它则完全不联网，这些照片除截图外会跳过。
-- 换了图标后如果程序坞里还是旧图标，退出 App 再打开一次即可。图标由 `tools/make_icon.py` 生成。
-- 视频和 Live Photo 的视频部分不分析。
+## Known limitations
+- The default similarity threshold (0.5) is an estimate. Try the latest 200 photos first and move the slider if groups are too loose or too tight.
+- Photos without a local original (iCloud "Optimize Mac Storage"): the "iCloud previews" switch is on by default and fetches a ~512 px preview for analysis and ~1,600 px for the preview window, never the original. With it off the app makes no network requests, and such photos are skipped except for the screenshot rule.
+- If the Dock still shows the old icon after an update, quit and reopen the app. The icon is generated by `tools/make_icon.py`.
+- Videos and the video part of Live Photos are not analysed.

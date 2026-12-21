@@ -250,6 +250,19 @@ enum ThumbJPEG {
     }
 }
 
+// MARK: - Learned preferences
+
+final class PersonalStore {
+    private let file = AppFiles.dir.appendingPathComponent("personal.json")
+    func load() -> Personal {
+        guard let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Personal.self, from: d) else { return Personal() }
+        return p
+    }
+    func save(_ p: Personal) {
+        if let d = try? JSONEncoder().encode(p) { try? d.write(to: file, options: .atomic) }
+    }
+}
+
 // MARK: - Whole-library batches
 
 /// One batch of the whole-library run. Photos are newest first; a batch is found again by its first and last photo.

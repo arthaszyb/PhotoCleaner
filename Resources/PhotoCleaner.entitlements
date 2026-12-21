@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- App Sandbox: required for the Mac App Store -->
+	<key>com.apple.security.app-sandbox</key><true/>
+	<!-- read and change the Photos library (PhotoKit) -->
+	<key>com.apple.security.personal-information.photos-library</key><true/>
+	<!-- no network entitlement: iCloud previews are fetched by Photos itself, not by this app -->
+</dict>
+</plist>

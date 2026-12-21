@@ -69,6 +69,9 @@ final class AppModel: ObservableObject {
     let cache = AnalysisCache()
     let log = DeletionLog()
     let batchStore = BatchStore()
+    let personalStore = PersonalStore()
+    /// What the app has learned from your "Keep this one" choices. Stays on this Mac.
+    @Published var personal = Personal()
 
     private var prints: [String: VNFeaturePrintObservation] = [:]
     private var assets: [String: PHAsset] = [:]
@@ -91,6 +94,7 @@ final class AppModel: ObservableObject {
     private let latestGroup = AtomicCounter()
 
     init() {
+        personal = personalStore.load()
         if let saved = batchStore.load() {
             batchRecords = saved.batches.map { r in
                 var r = r
@@ -347,9 +351,11 @@ final class AppModel: ObservableObject {
 
         let lists = ranges.map { Array(library[$0]) }
         let albums = albumIDs, icloud = allowICloud, ocr = useOCR, cache = self.cache, stopFlag = self.stopFlag
-        var rules = Rules()
-        rules.distance = Float(distance)
-        rules.windowSeconds = gap
+        var r0 = Rules()
+        r0.distance = Float(distance)
+        r0.windowSeconds = gap
+        r0.personal = personal.weights
+        let rules = r0                       // immutable copy for the background thread
         let total = library.count
         let began = Date()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -454,6 +460,13 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Forgets what was learned from your choices.
+    func resetPersonal() {
+        personal = Personal()
+        personalStore.save(personal)
+        regroup()
+    }
+
     func clearRun() {
         batchRecords = []; runMade = nil; runSize = 0; currentBatch = nil
         batchStore.clear()
@@ -475,10 +488,15 @@ final class AppModel: ObservableObject {
     // MARK: grouping (background, debounced)
 
     func regroup(preselect: Bool = false, note: String = "") {
-        guard !features.isEmpty else { return }
-        var rules = Rules()
-        rules.distance = Float(distance)
-        rules.windowSeconds = windowMinutes * 60
+        guard !features.isEmpty else {
+            analysis = Analysis()            // everything on screen was deleted: no stale groups
+            return
+        }
+        var r0 = Rules()
+        r0.distance = Float(distance)
+        r0.windowSeconds = windowMinutes * 60
+        r0.personal = personal.weights
+        let rules = r0                       // immutable copy for the background queue
         let prints = self.prints
         let kept = userKept
         let list = order.compactMap { id -> PhotoFeatures? in
@@ -502,10 +520,11 @@ final class AppModel: ObservableObject {
     private func apply(_ result: Analysis, preselect: Bool, note: String) {
         analysis = result
         grouping = false
+        let videoTicks = selected.filter { videoBytes[$0] != nil }   // videos are not part of the analysis
         if preselect {
-            selected = Set(result.verdicts.filter { $0.value.preselected }.map { $0.key })
+            selected = Set(result.verdicts.filter { $0.value.preselected }.map { $0.key }).union(videoTicks)
         } else {
-            selected = selected.filter { features[$0] != nil }   // keep your own ticks
+            selected = selected.filter { features[$0] != nil }.union(videoTicks)   // keep your own ticks
         }
         let n = result.verdicts.values.filter { $0.suggestion == .delete }.count
         let junk = result.junk.values.reduce(0) { $0 + $1.count }
@@ -544,6 +563,15 @@ final class AppModel: ObservableObject {
     /// "Keep this one": it becomes the kept photo of its group, the others are ticked
     /// (favourites, edited and hidden photos stay unticked), and the group counts as decided.
     func setKeeper(_ id: String, in g: SimilarGroup) {
+        // the app's own pick lost to yours: learn from it, so later groups lean your way
+        if g.bestID != id, !userKept.contains(g.bestID) {
+            let members = g.members.compactMap { features[$0] }
+            let v = Analyzer.vectors(members)
+            if let mine = v[id], let theirs = v[g.bestID] {
+                personal.learn(chosen: mine, over: theirs)
+                personalStore.save(personal)
+            }
+        }
         userKept.subtract(g.members)
         userKept.insert(id)
         for m in g.members {
@@ -716,8 +744,8 @@ final class AppModel: ObservableObject {
         }
         var parts: [String] = []
         if let s = place({ $0.subjectSharpness ?? $0.sharpness }) { parts.append(LF("sharpness %@", s)) }
-        if let s = place({ $0.faceQuality.map { Double($0) } }) { parts.append(LF("faces %@", s)) }
-        if let s = place({ $0.aesthetics.map { Double($0) } }) { parts.append(LF("aesthetics score %@", s)) }
+        if let s = place({ p in p.faceQuality.map { Double($0) } }) { parts.append(LF("faces %@", s)) }
+        if let s = place({ p in p.aesthetics.map { Double($0) } }) { parts.append(LF("aesthetics score %@", s)) }
         if let s = place({ -(abs($0.brightness - 0.5) + $0.darkFraction + $0.brightFraction) }) { parts.append(LF("exposure %@", s)) }
         if me.facesWithEyes > 0 { parts.append(me.eyesClosed > 0 ? L("someone's eyes are closed") : L("no closed eyes")) }
         let sure = g.confident ? L("Both methods agree.") : L("The two methods disagree or the difference is small.")

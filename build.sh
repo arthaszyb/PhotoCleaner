@@ -34,9 +34,17 @@ fi
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -R Resources/*.lproj "$APP/Contents/Resources/"   # English and Chinese (Simplified) text
+cp Resources/PrivacyInfo.xcprivacy "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
 touch "$APP"    # so Finder and the Dock pick up the new icon
 # ad-hoc signature so macOS can remember the Photos permission for this app
-codesign --force --deep --sign - "$APP"
+# SANDBOX=1 bash build.sh signs with the App Sandbox entitlements, as a Mac App Store build would run.
+# Sandboxed, the app keeps its data in ~/Library/Containers/local.photocleaner.app, so it analyses everything once more.
+if [ "${SANDBOX:-0}" = "1" ]; then
+  codesign --force --deep --sign - --entitlements Resources/PhotoCleaner.entitlements "$APP"
+  echo "Signed with App Sandbox entitlements."
+else
+  codesign --force --deep --sign - "$APP"
+fi
 echo
 echo "Done: $(pwd)/$APP"
 echo "Open: open \"$APP\""

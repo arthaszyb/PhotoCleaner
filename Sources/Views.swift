@@ -164,6 +164,7 @@ struct PhotoCell: View {
                 }
                 .buttonStyle(.plain)
                 .help(on ? L("Ticked, will be deleted. Click to untick") : L("Click to tick for deletion"))
+                .accessibilityLabel(on ? L("Ticked for deletion") : L("Tick for deletion"))
                 if let g = group, g.bestID != id {
                     HStack {
                         Spacer()
@@ -183,6 +184,8 @@ struct PhotoCell: View {
             .padding(3)
             .overlay(RoundedRectangle(cornerRadius: 10)
                 .stroke(isFocused ? Color.accentColor : Color.clear, lineWidth: 3))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(accessibilityText)
             WrapLayout {
                 ForEach(v?.tags ?? [], id: \.self) { TagChip(tag: $0, muted: v?.suggestion == .review) }
             }
@@ -196,6 +199,13 @@ struct PhotoCell: View {
             if let g = group, g.bestID != id { Button("Keep this one") { model.setKeeper(id, in: g) } }
             Button("Preview (Space)") { model.focused = id; model.previewID = id }
         }
+    }
+
+    /// What VoiceOver reads for the photo: its tags and when it was taken.
+    private var accessibilityText: String {
+        var parts = (model.verdict(id)?.tags ?? []).map { $0.label }
+        if !meta.isEmpty { parts.append(meta) }
+        return parts.isEmpty ? L("Photo") : parts.joined(separator: L(", "))
     }
 
     private var meta: String {
@@ -882,6 +892,7 @@ struct VideoCell: View {
                 }
                 .buttonStyle(.plain)
                 .help(on ? L("Ticked, will be deleted. Click to untick") : L("Click to tick for deletion"))
+                .accessibilityLabel(on ? L("Ticked for deletion") : L("Tick for deletion"))
             }
             .padding(3)
             .overlay(RoundedRectangle(cornerRadius: 10)
@@ -919,8 +930,24 @@ struct SettingsView: View {
                 model.distance = 0.5
                 model.windowMinutes = 3
             }
+            Divider()
+            Text("Learning from your choices").font(.headline)
+            Text(learningText).font(.caption).foregroundStyle(.secondary)
+            Button("Forget what was learned") { model.resetPersonal() }
+                .disabled(model.personal.lessons == 0)
         }
         .padding(20)
         .frame(width: 460)
+    }
+
+    private var learningText: String {
+        let p = model.personal
+        guard p.lessons > 0 else {
+            return L("Each time you press “Keep this one” on a photo the app did not pick, it learns a little about which photos you keep. Nothing leaves this Mac.")
+        }
+        var s = LF("Learned from %ld of your choices.", p.lessons)
+        let top = p.strongest.map { L($0) }
+        if !top.isEmpty { s += " " + LF("It now weighs %@ more.", top.joined(separator: L(", "))) }
+        return s
     }
 }

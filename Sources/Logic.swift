@@ -222,6 +222,7 @@ struct Rules {
     var maxBlock = 120                  // split very long bursts so grouping stays fast
     var eyesClosedRatio = 0.18          // eye height / eye width below this counts as closed
     var confidentGap = 0.08             // best must lead the runner-up by this much (0...1 scale)
+    var personal: [Double] = []         // weights learned from your choices (Personal), empty = none
 }
 
 // MARK: - Image metrics on a grey buffer (values 0...255, row-major)
@@ -469,7 +470,13 @@ enum Analyzer {
                 b[p.id] = a[p.id]      // no aesthetics score: method B falls back to A
             }
         }
-        func combined(_ p: PhotoFeatures) -> Double { ((a[p.id] ?? 0) + (b[p.id] ?? 0)) / 2 }
+        // what you taught the app with "Keep this one", on top of the two methods
+        let mine = rules.personal.isEmpty ? [:] : vectors(members)
+        func personalTerm(_ p: PhotoFeatures) -> Double {
+            guard let x = mine[p.id], x.count == rules.personal.count else { return 0 }
+            return 0.5 * zip(rules.personal, x).reduce(0) { $0 + $1.0 * $1.1 } / Double(x.count)
+        }
+        func combined(_ p: PhotoFeatures) -> Double { ((a[p.id] ?? 0) + (b[p.id] ?? 0)) / 2 + personalTerm(p) }
         var order = members.sorted { combined($0) > combined($1) }
 
         // a photo you picked, then a favourite or edited photo, always stays
@@ -486,6 +493,30 @@ enum Analyzer {
         let gap = order.count > 1 ? combined(order[0]) - combined(order[1]) : 1
         let confident = topA.id == topB.id && topA.id == order[0].id && gap >= rules.confidentGap
         return Ranking(best: order[0], order: order, confident: confident)
+    }
+
+    /// What the ranking looks at for each photo, scaled within the group (worst 0, best 1).
+    /// Order: sharpness, exposure, faces, resolution, aesthetics, eyes open, camera's burst pick (see Personal).
+    static func vectors(_ members: [PhotoFeatures]) -> [String: [Double]] {
+        func scaled(_ v: (PhotoFeatures) -> Double?) -> [String: Double] {
+            let vals = members.compactMap { p in v(p).map { (p.id, $0) } }
+            guard let lo = vals.map({ $0.1 }).min(), let hi = vals.map({ $0.1 }).max(), hi - lo > 1e-9 else {
+                return Dictionary(vals.map { ($0.0, 0.5) }, uniquingKeysWith: { a, _ in a })
+            }
+            return Dictionary(vals.map { ($0.0, ($0.1 - lo) / (hi - lo)) }, uniquingKeysWith: { a, _ in a })
+        }
+        let sharp = scaled { log(1 + ($0.subjectSharpness ?? $0.sharpness)) }
+        let expo = scaled { -(abs($0.brightness - 0.5) + $0.darkFraction + $0.brightFraction) }
+        let face = scaled { p in p.faceQuality.map { Double($0) } }
+        let res = scaled { log(Double(max($0.pixels, 1))) }
+        let aes = scaled { p in p.aesthetics.map { Double($0) } }
+        var out: [String: [Double]] = [:]
+        for p in members {
+            let eyesOpen = p.facesWithEyes > 0 ? 1 - Double(p.eyesClosed) / Double(p.facesWithEyes) : 0.5
+            out[p.id] = [sharp[p.id] ?? 0.5, expo[p.id] ?? 0.5, face[p.id] ?? 0.5, res[p.id] ?? 0.5,
+                         aes[p.id] ?? 0.5, eyesOpen, p.isBurstPick ? 1 : 0]
+        }
+        return out
     }
 
     static func compare(_ p: PhotoFeatures, to best: PhotoFeatures, rules: Rules, distance: Float?) -> [Tag] {
@@ -530,5 +561,38 @@ enum Analyzer {
         if p.textArea >= rules.textReviewArea && p.faceCount == 0 { return (.textPhoto, v(.review, [.textPhoto])) }
         if p.isUtility && p.faceCount == 0 { return (.utility, v(.review, [.utility])) }
         return nil
+    }
+}
+
+// MARK: - Learning from your choices
+
+/// Each time you press "Keep this one" on a photo the app did not pick, the weights move a little towards
+/// what that photo is better at. Later groups then lean towards the kind of photo you keep.
+/// It is a small perceptron on the differences between the two photos; nothing leaves the Mac.
+struct Personal: Codable, Equatable {
+    static let names = ["sharpness", "exposure", "faces", "resolution", "aesthetics", "eyes open", "burst pick"]
+    static let rate = 0.1
+    static let limit = 1.0
+
+    var weights: [Double] = []      // empty until the first lesson
+    var lessons = 0                 // how many of your choices it has learned from
+
+    mutating func learn(chosen: [Double], over other: [Double]) {
+        guard chosen.count == Personal.names.count, other.count == chosen.count else { return }
+        if weights.count != chosen.count { weights = Array(repeating: 0, count: chosen.count) }
+        let diff = zip(chosen, other).map { $0 - $1 }
+        let margin = zip(weights, diff).reduce(0) { $0 + $1.0 * $1.1 }
+        lessons += 1
+        guard margin <= 0.05 else { return }          // already prefers your pick: nothing to change
+        for i in weights.indices {
+            weights[i] = min(Personal.limit, max(-Personal.limit, weights[i] + Personal.rate * diff[i]))
+        }
+    }
+
+    /// The two things it has learned to weigh most, for the settings window. Empty before any lesson.
+    var strongest: [String] {
+        guard !weights.isEmpty else { return [] }
+        return weights.indices.sorted { abs(weights[$0]) > abs(weights[$1]) }
+            .prefix(2).filter { abs(weights[$0]) > 0.05 }.map { Personal.names[$0] }
     }
 }

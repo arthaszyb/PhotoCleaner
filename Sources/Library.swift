@@ -12,7 +12,7 @@ struct ScanOptions {
 enum LibraryError: LocalizedError {
     case notAuthorized
     var errorDescription: String? {
-        "没有访问“照片”的权限。请在 系统设置 → 隐私与安全性 → 照片 里给“照片清理”选“完全访问”，然后重新打开 App。"
+        L("No access to Photos. In System Settings > Privacy & Security > Photos, choose “Full Access” for PhotoCleaner, then reopen the app.")
     }
 }
 
@@ -56,6 +56,38 @@ final class PhotoLibrary {
         return out
     }
 
+    /// Everything deleting the asset frees: the photo, the video half of a Live Photo, a RAW pair, edited renders.
+    static func totalSize(_ res: [PHAssetResource]) -> Int64 {
+        res.reduce(Int64(0)) { $0 + ((($1.value(forKey: "fileSize") as? NSNumber)?.int64Value) ?? 0) }
+    }
+
+    struct VideoItem: Identifiable {
+        let id: String
+        let date: Date?
+        let duration: Double     // seconds
+        let bytes: Int64
+    }
+
+    /// All videos, largest first. Reads sizes only, no video data.
+    static func fetchVideos() -> (items: [VideoItem], assets: [String: PHAsset]) {
+        let opts = PHFetchOptions()
+        opts.includeHiddenAssets = true
+        let r = PHAsset.fetchAssets(with: .video, options: opts)
+        var list: [PHAsset] = []
+        r.enumerateObjects { a, _, _ in list.append(a) }
+        var items: [VideoItem] = []
+        items.reserveCapacity(list.count)
+        for a in list {
+            autoreleasepool {
+                let size = totalSize(PHAssetResource.assetResources(for: a))
+                items.append(VideoItem(id: a.localIdentifier, date: a.creationDate, duration: a.duration, bytes: size))
+            }
+        }
+        items.sort { $0.bytes > $1.bytes }
+        let map = Dictionary(list.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
+        return (items, map)
+    }
+
     /// Every photo that sits in one of your albums (your own, shared or synced).
     static func idsInUserAlbums() -> Set<String> {
         var ids = Set<String>()
@@ -69,8 +101,7 @@ final class PhotoLibrary {
     static func baseFeatures(_ a: PHAsset, albumIDs: Set<String>) -> PhotoFeatures {
         let res = PHAssetResource.assetResources(for: a)
         let edited = res.contains { $0.type == .adjustmentData || $0.type == .fullSizePhoto }
-        let original = res.first { $0.type == .photo } ?? res.first
-        let size = (original?.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
+        let size = PhotoLibrary.totalSize(res)
         return PhotoFeatures(id: a.localIdentifier, date: a.creationDate,
                              pixelWidth: a.pixelWidth, pixelHeight: a.pixelHeight, fileSize: size,
                              isScreenshot: a.mediaSubtypes.contains(.photoScreenshot),
@@ -242,4 +273,11 @@ enum Vision2 {
         }
         return ok ? (buf, w, h) : nil
     }
+}
+
+/// Tells the app when photos change in Apple's Photos app (for example deleted there), so no stale photo stays on screen.
+final class LibraryWatcher: NSObject, PHPhotoLibraryChangeObserver {
+    private let onChange: (PHChange) -> Void
+    init(onChange: @escaping (PHChange) -> Void) { self.onChange = onChange }
+    func photoLibraryDidChange(_ changeInstance: PHChange) { onChange(changeInstance) }
 }

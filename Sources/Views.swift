@@ -23,7 +23,7 @@ struct TagChip: View {
     var body: some View {
         let solid = tag.kind == .delete && !muted
         let color = (tag.kind == .delete && muted) ? Color.orange : tag.kind.color
-        Text(tag.rawValue)
+        Text(tag.label)
             .font(.system(size: 11, weight: .medium))
             .padding(.horizontal, 6).padding(.vertical, 2)
             .foregroundStyle(solid ? Color.white : color)
@@ -163,18 +163,18 @@ struct PhotoCell: View {
                     TickCircle(on: on).padding(6).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(on ? "已勾选，会被删除。点一下取消" : "点一下勾选删除")
+                .help(on ? L("Ticked, will be deleted. Click to untick") : L("Click to tick for deletion"))
                 if let g = group, g.bestID != id {
                     HStack {
                         Spacer()
                         Button { model.setKeeper(id, in: g) } label: {
-                            Label("设为保留", systemImage: "star")
+                            Label("Keep this one", systemImage: "star")
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 6).padding(.vertical, 3)
                                 .background(.regularMaterial, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("保留这一张，同组其余照片勾选删除")
+                        .help("Keep this photo and tick the rest of its group")
                         .padding(6)
                     }
                     .frame(width: 170)
@@ -192,9 +192,9 @@ struct PhotoCell: View {
         .frame(width: 176)
         .id(id)
         .contextMenu {
-            Button(on ? "不删除" : "勾选删除") { model.toggle(id) }
-            if let g = group, g.bestID != id { Button("设为保留") { model.setKeeper(id, in: g) } }
-            Button("预览（空格）") { model.focused = id; model.previewID = id }
+            Button(on ? L("Don’t delete") : L("Tick for deletion")) { model.toggle(id) }
+            if let g = group, g.bestID != id { Button("Keep this one") { model.setKeeper(id, in: g) } }
+            Button("Preview (Space)") { model.focused = id; model.previewID = id }
         }
     }
 
@@ -223,20 +223,23 @@ struct PreviewSheet: View {
             WrapLayout {
                 ForEach(model.verdict(id)?.tags ?? [], id: \.self) { TagChip(tag: $0, muted: model.verdict(id)?.suggestion == .review) }
             }
+            if let why = model.explanation(id) {
+                Text(why).font(.callout).foregroundStyle(.secondary)
+            }
             HStack(spacing: 12) {
                 Button { model.toggle(id) } label: {
                     HStack(spacing: 6) {
                         TickCircle(on: model.selected.contains(id))
-                        Text(model.selected.contains(id) ? "已勾选删除" : "勾选删除")
+                        Text(model.selected.contains(id) ? L("Ticked for deletion") : L("Tick for deletion"))
                     }
                 }
                 .buttonStyle(.plain)
                 Text(pos).foregroundStyle(.secondary).font(.callout.monospacedDigit())
                 Spacer()
-                Text("空格或 Esc 关闭，← → 切换，X 勾选，K 设为保留").font(.callout).foregroundStyle(.secondary)
+                Text("Space or Esc closes, ← → move, X ticks, K keeps").font(.callout).foregroundStyle(.secondary)
                 Button("‹") { model.step(-1) }
                 Button("›") { model.step(1) }
-                Button("关闭") { model.previewID = nil }
+                Button("Close") { model.previewID = nil }
             }
         }
         .padding(16)
@@ -261,30 +264,36 @@ struct GroupCard: View {
     let group: SimilarGroup
 
     var body: some View {
+        let reviewed = model.isReviewed(group)
         let ticked = group.members.filter { model.selected.contains($0) }
         let bytes = ticked.reduce(Int64(0)) { $0 + (model.features[$1]?.fileSize ?? 0) }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("\(group.members.count) 张").font(.headline)
+                Text(LF("%ld photos", group.members.count)).font(.headline)
                 if !ticked.isEmpty {
-                    Text("勾选 \(ticked.count) 张，约 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                    Text(LF("%ld ticked, about %@", ticked.count, ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)))
                         .foregroundStyle(.secondary)
                 }
                 if let d = model.features[group.bestID]?.date {
                     Text(d.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
                 }
                 if !group.confident {
-                    Text("需要你挑").font(.caption.weight(.semibold)).foregroundStyle(Color.orange)
+                    Text(Tag.closeCall.label).font(.caption.weight(.semibold)).foregroundStyle(Color.orange)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                         .help(Tag.closeCall.help)
                 }
                 Spacer()
-                Button(group.confident ? "只留最佳" : "只留第一张") { model.setGroup(group, keepBestOnly: true) }
-                Button("全部保留") { model.setGroup(group, keepBestOnly: false) }
+                if !reviewed {
+                    Button(group.confident ? L("Keep best only") : L("Keep first only")) { model.setGroup(group, keepBestOnly: true) }
+                    Button("Keep all") { model.setGroup(group, keepBestOnly: false) }
+                }
+                Button(reviewed ? L("Expand") : L("Done looking")) { model.toggleReviewed(group) }
+                    .help(reviewed ? L("Expand this group again") : L("Collapse this group; ticks stay as they are"))
             }
-            PhotoGrid(ids: group.members, group: group)
+            if !reviewed { PhotoGrid(ids: group.members, group: group) }
         }
+        .opacity(reviewed ? 0.6 : 1)
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
     }
@@ -303,39 +312,49 @@ struct DetailView: View {
                 switch model.section ?? .similar {
                 case .similar:
                     let groups = model.confidentGroups
-                    if groups.isEmpty { empty(model.uncertainGroups.isEmpty ? "没有相似照片" : "有把握的组都处理完了，看看左边“需要你挑”") }
+                    if groups.isEmpty { empty(model.uncertainGroups.isEmpty ? "No similar photos" : "All confident groups are done; see “Needs your pick” on the left") }
                     ForEach(groups) { GroupCard(group: $0) }
                 case .uncertain:
                     let groups = model.uncertainGroups
-                    if groups.isEmpty { empty("没有需要你挑的组") }
+                    if groups.isEmpty { empty("No groups need your pick") }
                     if !groups.isEmpty {
-                        Text("这些组里，两种挑选方法选的不一样，或者几张差别很小，所以没有预先勾选。点你想留的那张上的“设为保留”，同组其余照片会勾上；也可以“全部保留”。")
+                        Text("In these groups the two ranking methods picked different photos, or the photos are too close to call, so nothing is ticked. Press “Keep this one” on the photo you want and the rest of the group is ticked, or press “Keep all”.")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(groups) { GroupCard(group: $0) }
                 case .junk(let t):
-                    let ids = model.analysis.junk[t] ?? []
-                    if ids.isEmpty { empty("这一类没有照片") }
+                    let ids = model.junkIDs(t)
+                    if ids.isEmpty { empty(model.junkAgeDays > 0 ? "No photos of this kind in this time range" : "No photos of this kind") }
                     HStack {
                         Text(t.help).foregroundStyle(.secondary)
                         Spacer()
+                        Picker("Age", selection: $model.junkAgeDays) {
+                            Text("All").tag(0)
+                            Text("Older than 30 days").tag(30)
+                            Text("Older than 90 days").tag(90)
+                            Text("Older than a year").tag(365)
+                        }
+                        .frame(width: 150)
+                        .help("Show only photos taken before this range. Old screenshots can usually go as a whole")
                         if ids.isEmpty {
                             EmptyView()
                         } else if t == .idNumber {
-                            Button("全部移到“已隐藏”") { model.hide(ids) }.disabled(model.busy)
+                            Button("Move all to Hidden") { model.hide(ids) }.disabled(model.busy)
                         } else {
-                            Button("全选") { ids.forEach { model.selected.insert($0) } }
-                            Button("全不选") { ids.forEach { model.selected.remove($0) } }
+                            Button("Tick all") { ids.forEach { model.selected.insert($0) } }
+                            Button("Untick all") { ids.forEach { model.selected.remove($0) } }
                         }
                     }
                     PhotoGrid(ids: ids)
                 case .selected:
-                    if model.selected.isEmpty { empty("还没有勾选照片") }
+                    if model.selected.isEmpty { empty("No photos ticked yet") }
                     PhotoGrid(ids: model.selectedSorted)
                 case .deleted:
                     DeletedView()
                 case .batches:
                     BatchListView()
+                case .videos:
+                    VideosView()
                 }
                 }
             }
@@ -350,11 +369,11 @@ struct DetailView: View {
     /// Nothing analysed yet, or no access: show how the app works instead of an empty list.
     private var showWelcome: Bool {
         guard model.features.isEmpty, !model.scanning else { return false }
-        return model.section != .deleted && model.section != .batches
+        return model.section != .deleted && model.section != .batches && model.section != .videos
     }
 
     private func empty(_ s: String) -> some View {
-        Text(model.features.isEmpty ? "还没有分析。点上方“开始分析”。" : s)
+        Text(model.features.isEmpty ? L("Not analysed yet. Press “Start” above.") : L(s))
             .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(40)
     }
 }
@@ -382,25 +401,25 @@ struct DeletedView: View {
         let log = model.log
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                StatTile(title: "累计删除", value: "\(log.totalCount) 张")
-                StatTile(title: "累计释放", value: ByteCountFormatter.string(fromByteCount: log.totalBytes, countStyle: .file))
-                StatTile(title: "删除次数", value: "\(log.batches.count) 次")
-                StatTile(title: "第一次删除", value: log.firstDate?.formatted(date: .abbreviated, time: .omitted) ?? "—")
+                StatTile(title: L("Deleted in total"), value: LF("%ld photos", log.totalCount))
+                StatTile(title: L("Space freed"), value: ByteCountFormatter.string(fromByteCount: log.totalBytes, countStyle: .file))
+                StatTile(title: L("Deletions"), value: LF("%ld times", log.batches.count))
+                StatTile(title: L("First deletion"), value: log.firstDate?.formatted(date: .abbreviated, time: .omitted) ?? "—")
             }
-            Text("这里是“照片清理”自己记下的删除记录，只存在这台 Mac 上。删掉的照片先放在“照片”的“最近删除”里，30 天后系统才真正释放空间；在那里恢复的照片仍会算在这里。")
+            Text("PhotoCleaner keeps this record itself, only on this Mac. Deleted photos first go to Recently Deleted in Photos and the space is freed after 30 days; photos restored from there still count here.")
                 .font(.callout).foregroundStyle(.secondary)
             if recent > 0 {
                 HStack {
-                    Text("最近 30 天删除的 \(recent) 张还在“最近删除”里，可以恢复。").font(.callout)
-                    Button("打开“照片”") { PhotoLibrary.openPhotosApp() }
+                    Text(LF("%ld items deleted in the last 30 days are still in Recently Deleted and can be restored.", recent)).font(.callout)
+                    Button("Open Photos") { PhotoLibrary.openPhotosApp() }
                 }
             }
             if log.batches.isEmpty {
-                Text("还没有用这个 App 删除过照片。").foregroundStyle(.secondary).padding(.vertical, 30)
+                Text("Nothing has been deleted with this app yet.").foregroundStyle(.secondary).padding(.vertical, 30)
             }
             ForEach(log.batches) { BatchCard(batch: $0) }
             if !log.batches.isEmpty {
-                Button("清空删除记录…") { model.confirmClearLog = true }
+                Button("Clear the deletion record…") { model.confirmClearLog = true }
             }
         }
     }
@@ -420,7 +439,7 @@ struct BatchCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(batch.at.formatted(date: .abbreviated, time: .shortened)).font(.headline)
-                Text("\(batch.items.count) 张 · \(ByteCountFormatter.string(fromByteCount: batch.bytes, countStyle: .file))")
+                Text(LF("%ld items · %@", batch.items.count, ByteCountFormatter.string(fromByteCount: batch.bytes, countStyle: .file)))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -459,9 +478,9 @@ struct DeletedThumb: View {
 
     private var helpText: String {
         var parts: [String] = []
-        if let d = item.takenAt { parts.append("拍摄于 " + d.formatted(date: .abbreviated, time: .shortened)) }
+        if let d = item.takenAt { parts.append(LF("Taken %@", d.formatted(date: .abbreviated, time: .shortened))) }
         if item.bytes > 0 { parts.append(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) }
-        if !item.tags.isEmpty { parts.append(item.tags.joined(separator: "、")) }
+        if !item.tags.isEmpty { parts.append(item.tags.joined(separator: L(", "))) }
         return parts.joined(separator: " · ")
     }
 
@@ -484,32 +503,37 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $model.section) {
-                Section("相似照片") {
-                    Label("有把握（\(model.confidentGroups.count) 组）", systemImage: "square.on.square")
-                        .help("两种挑选方法都选了同一张，而且明显更好。其余照片已预先勾选")
+                Section("Similar photos") {
+                    Label(LF("Confident (%ld groups)", model.confidentGroups.count), systemImage: "square.on.square")
+                        .help("Both ranking methods picked the same photo and it is clearly better. The rest are pre-ticked")
                         .tag(NavItem.similar)
-                    Label("需要你挑（\(model.uncertainGroups.count) 组）", systemImage: "questionmark.square.dashed")
-                        .help("两种方法意见不一致或差别很小，没有预先勾选")
+                    Label(LF("Needs your pick (%ld groups)", model.uncertainGroups.count), systemImage: "questionmark.square.dashed")
+                        .help("The two methods disagree or the photos are too close; nothing is pre-ticked")
                         .tag(NavItem.uncertain)
                 }
-                Section("单张规则") {
+                Section("Single-photo rules") {
                     ForEach(model.junkSections, id: \.0) { item in
-                        Label("\(item.0.rawValue)（\(item.1.count)）", systemImage: icon(item.0))
+                        Label(LF("%@ (%ld)", item.0.label, item.1.count), systemImage: icon(item.0))
                             .foregroundStyle(item.1.isEmpty ? Color.secondary : Color.primary)
                             .help(item.0.help)
                             .tag(NavItem.junk(item.0))
                     }
                 }
                 if model.runningAll || !model.batchRecords.isEmpty {
-                    Section("整库分批") {
+                    Section("Whole library") {
                         Label(batchesTitle, systemImage: "square.stack.3d.up")
                             .tag(NavItem.batches)
                     }
                 }
+                Section("Videos") {
+                    Label(model.videos.isEmpty ? L("Videos (by size)") : LF("Videos (%ld)", model.videos.count), systemImage: "film")
+                        .help("All videos, largest first. In a large library videos usually take the most space")
+                        .tag(NavItem.videos)
+                }
                 Section {
-                    Label("已勾选（\(model.selected.count)）", systemImage: "checkmark.square")
+                    Label(LF("Ticked (%ld)", model.selected.count), systemImage: "checkmark.square")
                         .tag(NavItem.selected)
-                    Label("已删除（累计 \(model.log.totalCount) 张）", systemImage: "trash")
+                    Label(LF("Deleted (%ld in total)", model.log.totalCount), systemImage: "trash")
                         .tag(NavItem.deleted)
                 }
             }
@@ -523,28 +547,27 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Picker("每批", selection: $model.limitChoice) {
-                    Text("每批 200 张").tag(200)
-                    Text("每批 500 张").tag(500)
-                    Text("每批 2000 张").tag(2000)
-                    Text("一次全部").tag(0)
+                Picker("Batch size", selection: $model.limitChoice) {
+                    Text("200 per batch").tag(200)
+                    Text("500 per batch").tag(500)
+                    Text("2,000 per batch").tag(2000)
+                    Text("All at once").tag(0)
                 }
                 .frame(width: 130)
-                .help("从最新的照片开始，每次分析多少张。处理完点“下一批”接着往前")
-                Toggle("iCloud 小图", isOn: $model.allowICloud)
-                    .help("本机没有原图的照片，让“照片”从你自己的 iCloud 取一张约 512 像素的小图来分析，不下载原片。关掉则完全不联网，这些照片会跳过。")
-                Toggle("识别文字", isOn: $model.useOCR)
+                .help("How many photos to analyse at a time, newest first. Press “Next batch” to go on to older ones")
+                SettingsLink { Label("Settings", systemImage: "gearshape") }
+                    .help("iCloud previews, text recognition and other settings (⌘,)")
                 if model.scanning {
-                    Button { model.stop() } label: { Label("停止", systemImage: "stop.circle") }
-                        .help("停止后显示已经分析的部分，结果会保存，下次接着用")
+                    Button { model.stop() } label: { Label("Stop", systemImage: "stop.circle") }
+                        .help("Shows what has been analysed so far; results are saved for next time")
                 } else {
-                    Button { model.start() } label: { Label("开始分析", systemImage: "wand.and.stars") }
-                        .help("从最新的照片开始分析一批。分析过的照片会记住结果，下次只分析新的或改过的照片")
-                    Button { model.nextBatch() } label: { Label("下一批", systemImage: "forward") }
+                    Button { model.start() } label: { Label("Start", systemImage: "wand.and.stars") }
+                        .help("Analyses a batch, newest photos first. Results are remembered, so next time only new or changed photos are analysed")
+                    Button { model.nextBatch() } label: { Label("Next batch", systemImage: "forward") }
                         .disabled(!model.canGoNext)
-                        .help("按同样的张数分析更早的下一批")
-                    Button { model.runWholeLibrary() } label: { Label("整库分批分析", systemImage: "square.stack.3d.up") }
-                        .help("在后台把整个图库一批一批分析完，可能要几十分钟到几小时。分析时 Mac 不会自动睡眠；中途停止或关掉 App，下次会接着用已经分析的结果")
+                        .help("Analyses the next, older batch of the same size")
+                    Button { model.runWholeLibrary() } label: { Label("Analyse whole library", systemImage: "square.stack.3d.up") }
+                        .help("Analyses the whole library batch by batch in the background, which can take tens of minutes to hours. The Mac does not go to sleep meanwhile; if you stop or quit, the next run reuses what was analysed")
                 }
             }
         }
@@ -552,34 +575,34 @@ struct ContentView: View {
             if let id = model.previewID { PreviewSheet(id: id).environmentObject(model) }
         }
         .onAppear { model.installKeyMonitor() }
-        .alert("清空删除记录？", isPresented: $model.confirmClearLog) {
-            Button("清空", role: .destructive) { model.clearLog() }
-            Button("取消", role: .cancel) {}
+        .alert("Clear the deletion record?", isPresented: $model.confirmClearLog) {
+            Button("Clear", role: .destructive) { model.clearLog() }
+            Button("Cancel", role: .cancel) {}
         } message: {
-            Text("只清空这个 App 里的统计和缩略图，不影响“照片”里的任何照片。")
+            Text("Clears only this app’s totals and thumbnails. Nothing in Photos is touched.")
         }
-        .alert("删除 \(model.selected.count) 张照片？", isPresented: $model.confirmDelete) {
-            Button("删除", role: .destructive) { model.deleteSelected() }
-            Button("取消", role: .cancel) {}
+        .alert(LF("Delete %ld items?", model.selected.count), isPresented: $model.confirmDelete) {
+            Button("Delete", role: .destructive) { model.deleteSelected() }
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text(confirmText)
         }
         .alert(model.message ?? "", isPresented: Binding(get: { model.message != nil },
                                                          set: { if !$0 { model.message = nil; model.messageOffersPhotos = false } })) {
             if model.messageOffersPhotos {
-                Button("打开“照片”") { PhotoLibrary.openPhotosApp(); model.message = nil; model.messageOffersPhotos = false }
+                Button("Open Photos") { PhotoLibrary.openPhotosApp(); model.message = nil; model.messageOffersPhotos = false }
             }
-            Button("好") { model.message = nil; model.messageOffersPhotos = false }
+            Button("OK") { model.message = nil; model.messageOffersPhotos = false }
         }
     }
 
     private var confirmText: String {
-        var s = "约 \(ByteCountFormatter.string(fromByteCount: model.selectedBytes, countStyle: .file))：\(model.selectedBreakdown)。"
-        s += "如果这台 Mac 开着 iCloud 照片，删除会同步到你所有登录同一 Apple 账户的设备（iPhone、iPad 等）。"
-        if model.selected.count > 300 { s += "数量较多，建议先在左边“已勾选”里过一遍。" }
-        if model.selectedProtected > 0 { s += "其中 \(model.selectedProtected) 张是收藏、编辑过或已隐藏的照片。" }
-        if model.selectedInAlbum > 0 { s += "其中 \(model.selectedInAlbum) 张在你的某个相册里，删除后也会从相册里消失。" }
-        s += "macOS 还会再确认一次。删掉的照片在“照片”的“最近删除”里保留 30 天，可以恢复。"
+        var s = LF("About %@: %@. ", ByteCountFormatter.string(fromByteCount: model.selectedBytes, countStyle: .file), model.selectedBreakdown)
+        s += L("If iCloud Photos is on for this Mac, the deletion reaches every device signed in to the same Apple Account (iPhone, iPad and so on). ")
+        if model.selected.count > 300 { s += L("That is a lot; a look through “Ticked” on the left first is worth it. ") }
+        if model.selectedProtected > 0 { s += LF("%ld of them are favourites, edited or hidden. ", model.selectedProtected) }
+        if model.selectedInAlbum > 0 { s += LF("%ld of them are in one of your albums and will disappear from it too. ", model.selectedInAlbum) }
+        s += L("macOS asks once more. Deleted items stay in Recently Deleted in Photos for 30 days and can be restored there.")
         return s
     }
 
@@ -589,22 +612,22 @@ struct ContentView: View {
             if model.limitedAccess {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.orange)
-                    Text("你只允许“照片清理”访问部分照片，其余照片不会被分析。").font(.callout)
-                    Button("打开系统设置") { PhotoLibrary.openPrivacySettings() }
+                    Text("You allowed PhotoCleaner to see only some photos; the others are not analysed.").font(.callout)
+                    Button("Open System Settings") { PhotoLibrary.openPrivacySettings() }
                 }
             }
             if !model.batchLabel.isEmpty && !model.runningAll {
                 HStack(spacing: 10) {
                     Text(model.batchLabel).font(.callout)
                     if model.currentBatch == nil && model.remainingAfterBatch > 0 {
-                        Text("后面还有 \(model.remainingAfterBatch) 张").font(.callout).foregroundStyle(.secondary)
+                        Text(LF("%ld photos after this batch", model.remainingAfterBatch)).font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if model.currentBatch != nil {
-                        Button("这一批看完了，下一批") { model.finishBatch() }.disabled(model.scanning)
-                            .help("把这一批标成“已处理”，打开下一批还没看的")
+                        Button("Done with this batch, next") { model.finishBatch() }.disabled(model.scanning)
+                            .help("Marks this batch as reviewed and opens the next one you have not reviewed")
                     } else {
-                        Button("下一批") { model.nextBatch() }.disabled(!model.canGoNext)
+                        Button("Next batch") { model.nextBatch() }.disabled(!model.canGoNext)
                     }
                 }
             }
@@ -613,26 +636,26 @@ struct ContentView: View {
                 Text(model.status).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
                 HStack(spacing: 6) {
-                    Text("相似要求").font(.callout)
-                    Text("严格").font(.caption).foregroundStyle(.secondary)
+                    Text("Similarity").font(.callout)
+                    Text("Strict").font(.caption).foregroundStyle(.secondary)
                     Slider(value: $model.distance, in: 0.2...1.0, step: 0.05).frame(width: 100)
-                    Text("宽松").font(.caption).foregroundStyle(.secondary)
+                    Text("Loose").font(.caption).foregroundStyle(.secondary)
                 }
-                .help("两张照片要多像才算一组。往“严格”拉，只有几乎一样的才分到一组；往“宽松”拉，同一场景换了角度或表情也算一组")
+                .help("How alike two photos must be to share a group. Towards “Strict” only near-identical photos group together; towards “Loose” the same scene with another angle or expression also counts")
                 HStack(spacing: 6) {
-                    Text("连拍间隔").font(.callout)
+                    Text("Burst gap").font(.callout)
                     Slider(value: $model.windowMinutes, in: 1...30, step: 1).frame(width: 90)
-                    Text("\(Int(model.windowMinutes)) 分钟").font(.callout.monospacedDigit())
+                    Text(LF("%ld min", Int(model.windowMinutes))).font(.callout.monospacedDigit())
                 }
-                .help("相邻两张照片间隔不超过这么久，才会互相比较。间隔更长就当成另一次拍摄")
+                .help("Photos are compared only when each was taken within this time of the previous one. A longer pause counts as another shoot")
             }
             HStack {
-                Text("已勾选 \(model.selected.count) 张，约 \(ByteCountFormatter.string(fromByteCount: model.selectedBytes, countStyle: .file))")
+                Text(LF("%ld ticked, about %@", model.selected.count, ByteCountFormatter.string(fromByteCount: model.selectedBytes, countStyle: .file)))
                     .font(.callout)
                 Spacer()
-                Button("全部取消") { model.selected = [] }.disabled(model.selected.isEmpty)
+                Button("Clear ticks") { model.selected = [] }.disabled(model.selected.isEmpty)
                 Button(role: .destructive) { model.confirmDelete = true } label: {
-                    Text("删除勾选的 \(model.selected.count) 张")
+                    Text(LF("Delete %ld ticked", model.selected.count))
                 }
                 .buttonStyle(.borderedProminent).tint(.red)
                 .disabled(model.selected.isEmpty || model.busy)
@@ -645,7 +668,7 @@ struct ContentView: View {
     private var batchesTitle: String {
         let n = model.batchRecords.count
         let done = model.batchRecords.filter { $0.state == .reviewed }.count
-        return model.runningAll ? "正在分析（\(n) 批）" : "全部批次（\(done) / \(n) 已处理）"
+        return model.runningAll ? LF("Analysing (%ld batches)", n) : LF("All batches (%ld of %ld reviewed)", done, n)
     }
 
     private func icon(_ t: Tag) -> String {
@@ -673,19 +696,19 @@ struct BatchListView: View {
         let recs = model.batchRecords
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                StatTile(title: "批次", value: "\(recs.count) 批")
-                StatTile(title: "已处理", value: "\(recs.filter { $0.state == .reviewed }.count) 批")
-                StatTile(title: "建议删除", value: "\(recs.reduce(0) { $0 + $1.suggested }) 张")
-                StatTile(title: "可释放约", value: ByteCountFormatter.string(fromByteCount: recs.reduce(Int64(0)) { $0 + $1.suggestedBytes }, countStyle: .file))
+                StatTile(title: L("Batches"), value: LF("%ld batches", recs.count))
+                StatTile(title: L("Reviewed"), value: LF("%ld batches", recs.filter { $0.state == .reviewed }.count))
+                StatTile(title: L("Suggested for deletion"), value: LF("%ld photos", recs.reduce(0) { $0 + $1.suggested }))
+                StatTile(title: L("Could free about"), value: ByteCountFormatter.string(fromByteCount: recs.reduce(Int64(0)) { $0 + $1.suggestedBytes }, countStyle: .file))
             }
             HStack {
                 if let made = model.runMade {
-                    Text("每批约 \(model.runSize) 张，\(made.formatted(date: .abbreviated, time: .shortened)) 开始分析。“建议删除”只算有把握的组和单张规则。")
+                    Text(LF("About %ld photos per batch, started %@. “Suggested for deletion” counts confident groups and single-photo rules only.", model.runSize, made.formatted(date: .abbreviated, time: .shortened)))
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("清除分批记录") { model.clearRun() }.disabled(model.scanning)
-                    .help("只清除这个列表，分析结果仍然保存，照片不受影响")
+                Button("Clear batch list") { model.clearRun() }.disabled(model.scanning)
+                    .help("Clears this list only; analysis results stay saved and photos are not touched")
             }
             LazyVStack(alignment: .leading, spacing: 8) {
                 ForEach(recs) { BatchRow(rec: $0) }
@@ -702,7 +725,7 @@ struct BatchRow: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("第 \(rec.number) 批").font(.headline)
+                    Text(LF("Batch %ld", rec.number)).font(.headline)
                     Text(dates).foregroundStyle(.secondary)
                     stateChip
                 }
@@ -710,11 +733,11 @@ struct BatchRow: View {
             }
             Spacer()
             if rec.state == .reviewed {
-                Button("标回未处理") { model.markReviewed(rec.number, false) }
+                Button("Mark as not reviewed") { model.markReviewed(rec.number, false) }
             } else if rec.state == .ready {
-                Button("标为已处理") { model.markReviewed(rec.number) }
+                Button("Mark as reviewed") { model.markReviewed(rec.number) }
             }
-            Button("打开") { model.openBatch(rec.number) }
+            Button("Open") { model.openBatch(rec.number) }
                 .disabled(model.scanning || rec.state == .waiting || rec.state == .working)
         }
         .padding(12)
@@ -725,17 +748,17 @@ struct BatchRow: View {
         let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .none
         let a = rec.oldest.map { f.string(from: $0) } ?? "?"
         let b = rec.newest.map { f.string(from: $0) } ?? "?"
-        return "\(a) 至 \(b) · \(rec.count) 张"
+        return LF("%@ to %@ · %ld photos", a, b, rec.count)
     }
 
     private var summary: String {
         switch rec.state {
-        case .waiting: return "等待分析"
-        case .working: return "正在分析……"
+        case .waiting: return L("Waiting to be analysed")
+        case .working: return L("Analysing…")
         default:
             let size = ByteCountFormatter.string(fromByteCount: rec.suggestedBytes, countStyle: .file)
-            var s = "\(rec.groups) 组相似（\(rec.needsPick) 组需要你挑）· 建议删除 \(rec.suggested) 张，约 \(size) · 单张规则 \(rec.junk) 张"
-            if rec.state == .stopped { s = "分析到一半停止了，结果不完整。" + s }
+            var s = LF("%ld similar groups (%ld need your pick) · %ld suggested for deletion, about %@ · %ld by single-photo rules", rec.groups, rec.needsPick, rec.suggested, size, rec.junk)
+            if rec.state == .stopped { s = L("Stopped halfway; results are incomplete. ") + s }
             return s
         }
     }
@@ -743,11 +766,11 @@ struct BatchRow: View {
     private var stateChip: some View {
         let (text, color): (String, Color) = {
             switch rec.state {
-            case .waiting: return ("等待", .secondary)
-            case .working: return ("分析中", .blue)
-            case .ready: return ("待处理", .orange)
-            case .reviewed: return ("已处理", .green)
-            case .stopped: return ("未完成", .red)
+            case .waiting: return (L("Waiting"), .secondary)
+            case .working: return (L("Analysing"), .blue)
+            case .ready: return (L("To review"), .orange)
+            case .reviewed: return (L("Reviewed"), .green)
+            case .stopped: return (L("Incomplete"), .red)
             }
         }()
         return Text(text).font(.caption.weight(.semibold)).foregroundStyle(color)
@@ -763,31 +786,31 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("清理相似照片和没用的截图").font(.title2.weight(.semibold))
-            Text("所有分析都在这台 Mac 上完成，照片不会上传。没有你的确认，任何照片都不会被删除。")
+            Text("Clean up similar photos and useless screenshots").font(.title2.weight(.semibold))
+            Text("All analysis happens on this Mac; no photo is uploaded. Nothing is deleted without your confirmation.")
                 .foregroundStyle(.secondary)
             if model.authorized == false {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("还没有访问“照片”的权限。").font(.headline)
-                    Text("在 系统设置 → 隐私与安全性 → 照片 里给“照片清理”选“完全访问”，然后回来点“开始分析”。")
-                    Button("打开系统设置") { PhotoLibrary.openPrivacySettings() }
+                    Text("No access to Photos yet.").font(.headline)
+                    Text("In System Settings > Privacy & Security > Photos, choose “Full Access” for PhotoCleaner, then come back and press “Start”.")
+                    Button("Open System Settings") { PhotoLibrary.openPrivacySettings() }
                 }
                 .padding(12)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             VStack(alignment: .leading, spacing: 10) {
-                step(1, "在上方选每批分析多少张。从最新的照片开始，处理完一批再点“下一批”。")
-                step(2, "点“开始分析”。第一次比较慢，之后只分析新的或改过的照片。想一次跑完整个图库，用“整库分批分析”，跑完再逐批查看。")
-                step(3, "看“有把握”和“需要你挑”两个列表。左上角的圆圈勾选要删的照片，或者在想留的那张上点“设为保留”。")
-                step(4, "点底部的删除。删掉的照片在“照片”的“最近删除”里保留 30 天。")
+                step(1, "Choose the batch size at the top. Analysis starts with the newest photos; press “Next batch” when you are done with one.")
+                step(2, "Press “Start”. The first run is slow; later runs analyse only new or changed photos. To do the whole library at once, use “Analyse whole library” and review the batches afterwards.")
+                step(3, "Go through “Confident” and “Needs your pick”. Tick photos to delete with the circle in the top-left corner, or press “Keep this one” on the photo you want.")
+                step(4, "Press Delete at the bottom. Deleted photos stay in Recently Deleted in Photos for 30 days.")
             }
-            Text("快捷键：空格预览，← → 切换，X 勾选或取消，K 设为保留，⌘⌫ 删除勾选的照片。")
+            Text("Shortcuts: Space previews, ← → move, X ticks or unticks, K keeps a photo, ⌘⌫ deletes the ticked photos.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack(spacing: 10) {
-                Button("开始分析") { model.start() }
+                Button("Start") { model.start() }
                     .buttonStyle(.borderedProminent)
                 if model.canGoNext {
-                    Button("从上次停下的地方继续") { model.nextBatch() }
+                    Button("Continue where I left off") { model.nextBatch() }
                 }
             }
         }
@@ -800,7 +823,104 @@ struct WelcomeView: View {
             Text("\(n)").font(.callout.weight(.bold))
                 .frame(width: 22, height: 22)
                 .background(Circle().fill(Color.accentColor.opacity(0.18)))
-            Text(text).fixedSize(horizontal: false, vertical: true)
+            Text(L(text)).fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+// MARK: - Videos
+
+struct VideosView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let total = model.videos.reduce(Int64(0)) { $0 + $1.bytes }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                if model.loadingVideos {
+                    ProgressView().controlSize(.small)
+                    Text("Reading the list of videos…").foregroundStyle(.secondary)
+                } else if model.videos.isEmpty {
+                    Text("Videos not read yet.").foregroundStyle(.secondary)
+                } else {
+                    Text(LF("%ld videos, %@ in total, largest first.", model.videos.count, ByteCountFormatter.string(fromByteCount: total, countStyle: .file)))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(model.videos.isEmpty ? L("Read videos") : L("Read again")) { model.loadVideos() }
+                    .disabled(model.loadingVideos)
+            }
+            Text("Videos are not compared for similarity; they are listed by size so you can pick large ones. Tick with the circle in the top-left corner; Space previews.")
+                .font(.callout).foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 176, maximum: 176), spacing: 12, alignment: .top)],
+                      alignment: .leading, spacing: 14) {
+                ForEach(model.videos) { VideoCell(item: $0) }
+            }
+        }
+        .onAppear { if model.videos.isEmpty { model.loadVideos() } }
+    }
+}
+
+struct VideoCell: View {
+    @EnvironmentObject var model: AppModel
+    let item: PhotoLibrary.VideoItem
+
+    var body: some View {
+        let on = model.selected.contains(item.id)
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack(alignment: .topLeading) {
+                Thumb(id: item.id)
+                    .frame(width: 170, height: 130)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(on ? Color.red : Color.clear, lineWidth: 3))
+                    .opacity(on ? 0.7 : 1)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { model.focused = item.id; model.previewID = item.id }
+                    .simultaneousGesture(TapGesture().onEnded { model.focused = item.id })
+                Button { model.toggle(item.id) } label: {
+                    TickCircle(on: on).padding(6).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(on ? L("Ticked, will be deleted. Click to untick") : L("Click to tick for deletion"))
+            }
+            .padding(3)
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .stroke(model.focused == item.id ? Color.accentColor : Color.clear, lineWidth: 3))
+            Text("\(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) · \(VideoCell.duration(item.duration))")
+                .font(.callout.weight(.medium))
+            Text(item.date?.formatted(date: .numeric, time: .shortened) ?? "")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(width: 176)
+        .id(item.id)
+    }
+
+    static func duration(_ s: Double) -> String {
+        let t = Int(s.rounded())
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
+                         : String(format: "%d:%02d", t / 60, t % 60)
+    }
+}
+
+// MARK: - Settings (⌘,)
+
+struct SettingsView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Form {
+            Toggle("iCloud previews", isOn: $model.allowICloud)
+            Text("For photos whose original is not on this Mac, Photos fetches a preview of about 512 pixels from your own iCloud for analysis, never the original. Turned off, the app makes no network requests and skips those photos.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Recognise text", isOn: $model.useOCR)
+            Text("Finds receipts, pickup codes, ID numbers and the like. Analysis is much faster without it, but those categories are not found.")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("Reset similarity and burst gap") {
+                model.distance = 0.5
+                model.windowMinutes = 3
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }

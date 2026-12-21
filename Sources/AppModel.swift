@@ -10,6 +10,7 @@ enum NavItem: Hashable {
     case selected
     case deleted
     case batches        // the whole-library batch run
+    case videos         // all videos, largest first
 }
 
 final class AppModel: ObservableObject {
@@ -35,10 +36,16 @@ final class AppModel: ObservableObject {
     @Published var authorized: Bool?
     @Published var limitedAccess = false      // you allowed only some photos
     @Published var messageOffersPhotos = false // the open message gets an "Open Photos" button
+    // videos
+    @Published var videos: [PhotoLibrary.VideoItem] = []
+    @Published var loadingVideos = false
+    // review helpers
+    @Published var reviewedGroups = Set<String>()   // groups you marked as looked at (this session)
+    @Published var junkAgeDays = 0                  // single-photo lists: 0 = all, else only photos older than this
     @Published var scanning = false
     @Published var grouping = false
     @Published var progress = 0.0
-    @Published var status = "点“开始分析”。分析只在这台 Mac 上进行，照片不会上传。"
+    @Published var status = L("Press “Start”. Analysis runs only on this Mac; no photo is uploaded.")
     @Published var analysis = Analysis()
     @Published var features: [String: PhotoFeatures] = [:]
     @Published var selected = Set<String>()
@@ -76,6 +83,9 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(nextStartID, forKey: "nextStartID") }
     }
     private var activity: NSObjectProtocol?
+    private var videoAssets: [String: PHAsset] = [:]
+    private var videoBytes: [String: Int64] = [:]
+    private var watcher: LibraryWatcher?
     private let stopFlag = AtomicFlag()
     private let groupQueue = DispatchQueue(label: "photocleaner.group", qos: .userInitiated)
     private let latestGroup = AtomicCounter()
@@ -92,13 +102,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var selectedBytes: Int64 { selected.reduce(0) { $0 + (features[$1]?.fileSize ?? 0) } }
+    var selectedBytes: Int64 { selected.reduce(0) { $0 + bytes($1) } }
+    /// Size of a photo or a video: everything deleting it frees.
+    func bytes(_ id: String) -> Int64 { features[id]?.fileSize ?? videoBytes[id] ?? 0 }
     var selectedProtected: Int { selected.filter { features[$0]?.protected == true }.count }
     var selectedInAlbum: Int { selected.filter { features[$0]?.inUserAlbum == true }.count }
     var confidentGroups: [SimilarGroup] { analysis.groups.filter { $0.confident } }
     var uncertainGroups: [SimilarGroup] { analysis.groups.filter { !$0.confident } }
 
-    func asset(_ id: String) -> PHAsset? { assets[id] }
+    func asset(_ id: String) -> PHAsset? { assets[id] ?? videoAssets[id] }
     func verdict(_ id: String) -> Verdict? { analysis.verdicts[id] }
 
     // MARK: batches
@@ -143,8 +155,9 @@ final class AppModel: ObservableObject {
             self.authorized = access != .denied
             self.limitedAccess = access == .limited
             guard access != .denied else { self.status = LibraryError.notAuthorized.errorDescription!; return }
+            self.watchLibrary()
             if !reload && !self.library.isEmpty { then(); return }
-            self.status = "正在读取图库……"
+            self.status = L("Reading the photo library…")
             DispatchQueue.global(qos: .userInitiated).async {
                 let list = PhotoLibrary.fetchAssets(limit: nil)
                 let albums = PhotoLibrary.idsInUserAlbums()
@@ -161,8 +174,8 @@ final class AppModel: ObservableObject {
         let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .none
         let newest = library[r.lowerBound].creationDate.map { f.string(from: $0) } ?? "?"
         let oldest = library[r.upperBound - 1].creationDate.map { f.string(from: $0) } ?? "?"
-        var s = number.map { "第 \($0) 批：" } ?? ""
-        s += "第 \(r.lowerBound + 1)–\(r.upperBound) 张（共 \(library.count) 张），\(oldest) 至 \(newest)"
+        var s = number.map { LF("Batch %ld: ", $0) } ?? ""
+        s += LF("photos %ld–%ld of %ld, %@ to %@", r.lowerBound + 1, r.upperBound, library.count, oldest, newest)
         return s
     }
 
@@ -188,7 +201,7 @@ final class AppModel: ObservableObject {
         withLibrary(reload: false) {     // after a relaunch the photo list is read first
             guard let i = self.libraryIndex[id] else {
                 self.nextStartID = nil
-                self.status = "上次停下的那张照片已经不在图库里了。请点“开始分析”，从最新的照片重新开始。"
+                self.status = L("The photo where you stopped last time is no longer in the library. Press “Start” to begin again from the newest photos.")
                 return
             }
             self.scan(AppModel.range(in: self.library, from: i, size: self.limitChoice, gap: self.windowMinutes * 60), number: nil)
@@ -211,14 +224,15 @@ final class AppModel: ObservableObject {
     }
 
     private func scan(_ r: Range<Int>, number: Int?) {
-        guard !r.isEmpty else { status = "没有更多照片了。"; return }
+        guard !r.isEmpty else { status = L("No more photos."); return }
         let list = Array(library[r])
         nextStartID = r.upperBound < library.count ? library[r.upperBound].localIdentifier : nil
         batchLabel = label(r, number: number)
-        scanning = true; progress = 0; selected = []; analysis = Analysis(); features = [:]
+        scanning = true; progress = 0; analysis = Analysis(); features = [:]
+        selected = selected.filter { videoBytes[$0] != nil }   // video ticks stay; photo ticks belong to the old batch
         focused = nil; previewID = nil
         section = .similar
-        status = "正在分析……"
+        status = L("Analysing…")
         stopFlag.set(false)
         beginBusyWork()
         let albums = albumIDs, icloud = allowICloud, ocr = useOCR, cache = self.cache, stopFlag = self.stopFlag
@@ -229,12 +243,12 @@ final class AppModel: ObservableObject {
                 let secs = Date().timeIntervalSince(began)
                 DispatchQueue.main.async {
                     self.progress = Double(done) / Double(max(total, 1))
-                    var s = "正在分析 \(done) / \(total) 张"
-                    if hits > 0 { s += "（\(hits) 张用上次的结果）" }
+                    var s = LF("Analysing %ld of %ld photos", done, total)
+                    if hits > 0 { s += LF(" (%ld from last time)", hits) }
                     if done - hits > 50 && done < total {
-                        s += "，约剩 \(AppModel.duration(Double(total - done) * secs / Double(max(done, 1))))"
+                        s += LF(", about %@ left", AppModel.duration(Double(total - done) * secs / Double(max(done, 1))))
                     }
-                    self.status = s + "……"
+                    self.status = s + "…"
                 }
             }
             let stopped = stopFlag.get()
@@ -246,7 +260,7 @@ final class AppModel: ObservableObject {
                 self.skipped = res.feats.values.filter { !$0.analysed }.count
                 self.scanning = false
                 self.endBusyWork()
-                self.regroup(preselect: true, note: stopped ? "已停止。" : "")
+                self.regroup(preselect: true, note: stopped ? L("Stopped. ") : "")
             }
         }
     }
@@ -313,7 +327,7 @@ final class AppModel: ObservableObject {
             let r = AppModel.range(in: library, from: i, size: size, gap: gap)
             ranges.append(r); i = r.upperBound
         }
-        guard !ranges.isEmpty else { status = "图库里没有照片。"; return }
+        guard !ranges.isEmpty else { status = L("The library has no photos."); return }
         batchRecords = ranges.enumerated().map { (k, r) -> BatchRecord in
             var rec = BatchRecord(number: k + 1, firstID: library[r.lowerBound].localIdentifier,
                                   lastID: library[r.upperBound - 1].localIdentifier,
@@ -348,11 +362,11 @@ final class AppModel: ObservableObject {
                     let secs = Date().timeIntervalSince(began)
                     DispatchQueue.main.async {
                         self.progress = Double(all) / Double(max(total, 1))
-                        var s = "整库分析：第 \(k + 1) / \(lists.count) 批，已完成 \(all) / \(total) 张"
+                        var s = LF("Whole library: batch %ld of %ld, %ld of %ld photos done", k + 1, lists.count, all, total)
                         if all > 200 && all < total {
-                            s += "，约剩 \(AppModel.duration(Double(total - all) * secs / Double(max(all, 1))))"
+                            s += LF(", about %@ left", AppModel.duration(Double(total - all) * secs / Double(max(all, 1))))
                         }
-                        self.status = s + "……"
+                        self.status = s + "…"
                     }
                 }
                 let stoppedHere = stopFlag.get() && r.feats.count < list.count
@@ -386,8 +400,8 @@ final class AppModel: ObservableObject {
                 let ready = self.batchRecords.filter { $0.state == .ready || $0.state == .reviewed }.count
                 let n = self.batchRecords.reduce(0) { $0 + $1.suggested }
                 let bytes = self.batchRecords.reduce(Int64(0)) { $0 + $1.suggestedBytes }
-                self.status = (stopped ? "已停止。" : "整库分析完成。")
-                    + "\(ready) / \(self.batchRecords.count) 批已分析，共建议删除 \(n) 张，约 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))。在左边“整库分批”里逐批查看。"
+                self.status = (stopped ? L("Stopped. ") : L("Whole library analysed. "))
+                    + LF("%ld of %ld batches analysed; %ld photos suggested for deletion, about %@. Review them batch by batch under “Whole library” on the left.", ready, self.batchRecords.count, n, ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
             }
         }
     }
@@ -416,7 +430,7 @@ final class AppModel: ObservableObject {
                 }
                 if let lo = idx.first, let hi = idx.last { r = lo..<(hi + 1) }
             }
-            guard let range = r else { self.status = "第 \(number) 批的照片已经不在图库里了。"; return }
+            guard let range = r else { self.status = LF("The photos of batch %ld are no longer in the library.", number); return }
             self.currentBatch = number
             self.scan(range, number: number)
         }
@@ -436,7 +450,7 @@ final class AppModel: ObservableObject {
             openBatch(next.number)
         } else {
             section = .batches
-            status = "后面没有没看过的批次了。"
+            status = L("No unreviewed batches left after this one.")
         }
     }
 
@@ -453,9 +467,9 @@ final class AppModel: ObservableObject {
     }
 
     static func duration(_ s: Double) -> String {
-        if s < 90 { return "1 分钟" }
-        if s < 3600 { return "\(Int(s / 60)) 分钟" }
-        return String(format: "%.1f 小时", s / 3600)
+        if s < 90 { return L("1 minute") }
+        if s < 3600 { return LF("%ld minutes", Int(s / 60)) }
+        return LF("%.1f hours", s / 3600)
     }
 
     // MARK: grouping (background, debounced)
@@ -496,9 +510,9 @@ final class AppModel: ObservableObject {
         let n = result.verdicts.values.filter { $0.suggestion == .delete }.count
         let junk = result.junk.values.reduce(0) { $0 + $1.count }
         let sure = result.groups.filter { $0.confident }.count
-        var s = note + "分析了 \(features.count - skipped) 张：\(sure) 组有把握，\(result.groups.count - sure) 组需要你挑，\(junk) 张命中单张规则，预先勾选 \(n) 张。"
-        if result.skippedGroups > 0 { s += " 另有 \(result.skippedGroups) 组相似照片都是收藏、编辑过或隐藏的，没有列出。" }
-        if limitedAccess { s += " 你只允许了部分照片，没选的照片不会被分析。" }
+        var s = note + LF("Analysed %ld photos: %ld confident groups, %ld groups need your pick, %ld photos caught by single-photo rules, %ld pre-ticked.", features.count - skipped, sure, result.groups.count - sure, junk, n)
+        if result.skippedGroups > 0 { s += LF(" %ld more similar groups are not listed because they are all favourites, edited or hidden.", result.skippedGroups) }
+        if limitedAccess { s += L(" You allowed only some photos; the others are not analysed.") }
         // keep the whole-library list in step with what you see after ticking changes or deletions
         if let c = currentBatch, let k = batchRecords.firstIndex(where: { $0.number == c }) {
             let ids = result.verdicts.filter { $0.value.suggestion == .delete }.map { $0.key }
@@ -510,8 +524,8 @@ final class AppModel: ObservableObject {
             saveRun()
         }
         if skipped > 0 {
-            s += " \(skipped) 张没取到预览，只按截图标记判断"
-            s += allowICloud ? "。" : "（可以打开“iCloud 小图”再分析）。"
+            s += LF(" %ld photos had no preview and were judged by the screenshot flag only", skipped)
+            s += allowICloud ? L(".") : L(" (turn on “iCloud previews” in Settings and analyse again).")
         }
         status = s
     }
@@ -544,14 +558,17 @@ final class AppModel: ObservableObject {
         let ids = Array(selected)
         guard !ids.isEmpty else { return }
         busy = true
-        status = "正在准备删除记录……"
+        status = L("Preparing the deletion record…")
         // what the record keeps: date, size, tags and a small thumbnail made before the photo goes
-        let items = ids.map { id in
-            DeletedItem(id: id, takenAt: features[id]?.date, bytes: features[id]?.fileSize ?? 0,
-                        tags: (analysis.verdicts[id]?.tags ?? []).map { $0.rawValue }, thumb: nil)
+        let videoDates = Dictionary(videos.map { ($0.id, $0.date) }, uniquingKeysWith: { a, _ in a })
+        let items = ids.map { id -> DeletedItem in
+            let isVideo = videoBytes[id] != nil
+            let tags = isVideo ? [L("Video")] : (analysis.verdicts[id]?.tags ?? []).map { $0.label }
+            return DeletedItem(id: id, takenAt: features[id]?.date ?? (videoDates[id] ?? nil), bytes: bytes(id),
+                               tags: tags, thumb: nil)
         }
         let thumbIDs = Array(ids.prefix(DeletionLog.maxThumbs))
-        let thumbAssets = thumbIDs.compactMap { assets[$0] }
+        let thumbAssets = thumbIDs.compactMap { asset($0) }
         Task { @MainActor in
             let thumbs = await Task.detached(priority: .userInitiated) { () -> [String: Data] in
                 let out = LockedDict()
@@ -573,14 +590,17 @@ final class AppModel: ObservableObject {
                 self.remove(Array(gone))
                 let bytes: Int64 = done.reduce(0) { $0 + $1.bytes }
                 let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                self.message = "已删除 \(done.count) 张，约 \(size)。它们在“照片”的“最近删除”里，30 天内可以恢复，30 天后系统才真正释放空间。左边“已删除”里有记录。"
+                var m = LF("Deleted %ld items, about %@. They are in Recently Deleted in Photos and can be restored for 30 days; the space is freed after that. The Deleted page on the left keeps a record.", done.count, size)
+                let missing = ids.count - done.count
+                if missing > 0 { m += LF(" %ld more were already gone from the library (perhaps deleted in Photos) and are not counted.", missing) }
+                self.message = m
                 self.messageOffersPhotos = true
             } catch {
                 let ns = error as NSError
                 if ns.domain == PHPhotosErrorDomain && ns.code == 3072 {  // PHPhotosErrorUserCancelled
-                    self.message = "你在系统确认框里取消了，没有删除任何照片。"
+                    self.message = L("You cancelled in the system dialog; nothing was deleted.")
                 } else {
-                    self.message = "删除失败：\(error.localizedDescription)"
+                    self.message = LF("Deleting failed: %@", error.localizedDescription)
                 }
                 self.regroup()
             }
@@ -600,9 +620,9 @@ final class AppModel: ObservableObject {
                 try await PhotoLibrary.hidePhotos(ids: ids)
                 for id in ids { self.features[id]?.isHidden = true }
                 self.regroup()
-                self.message = "已把 \(ids.count) 张移到“已隐藏”。"
+                self.message = LF("Moved %ld photos to Hidden.", ids.count)
             } catch {
-                self.message = "没有隐藏：\(error.localizedDescription)"
+                self.message = LF("Not hidden: %@", error.localizedDescription)
             }
             self.busy = false
         }
@@ -614,7 +634,9 @@ final class AppModel: ObservableObject {
         if let p = previewID, gone.contains(p) { previewID = nil }
         for id in ids {
             features[id] = nil; prints[id] = nil; assets[id] = nil
+            videoAssets[id] = nil; videoBytes[id] = nil
         }
+        if videos.contains(where: { gone.contains($0.id) }) { videos.removeAll { gone.contains($0.id) } }
         selected.subtract(gone)
         userKept.subtract(gone)
         order.removeAll { gone.contains($0) }
@@ -638,27 +660,105 @@ final class AppModel: ObservableObject {
         switch section ?? .similar {
         case .similar: return confidentGroups.flatMap { $0.members }
         case .uncertain: return uncertainGroups.flatMap { $0.members }
-        case .junk(let t): return analysis.junk[t] ?? []
+        case .junk(let t): return junkIDs(t)
+        case .videos: return videos.map { $0.id }
         case .selected: return selectedSorted
         case .deleted, .batches: return []
         }
     }
 
-    /// Where the ticked photos come from, for the delete confirmation: "相似照片 120 张，截图 40 张".
+    /// Where the ticked photos come from, for the delete confirmation: "120 similar photos, 40 screenshots".
     var selectedBreakdown: String {
         let inGroups = Set(analysis.groups.flatMap { $0.members })
         var junkOf: [String: Tag] = [:]
         for (t, ids) in analysis.junk { for id in ids { junkOf[id] = t } }
-        var similar = 0, other = 0
+        var similar = 0, other = 0, vids = 0
         var byTag: [Tag: Int] = [:]
         for id in selected {
-            if inGroups.contains(id) { similar += 1 } else if let t = junkOf[id] { byTag[t, default: 0] += 1 } else { other += 1 }
+            if videoBytes[id] != nil { vids += 1 } else if inGroups.contains(id) { similar += 1 } else if let t = junkOf[id] { byTag[t, default: 0] += 1 } else { other += 1 }
         }
         var parts: [String] = []
-        if similar > 0 { parts.append("相似照片 \(similar) 张") }
-        for t in AppModel.junkOrder { if let n = byTag[t] { parts.append("\(t.rawValue) \(n) 张") } }
-        if other > 0 { parts.append("其他 \(other) 张") }
-        return parts.joined(separator: "，")
+        if similar > 0 { parts.append(LF("%ld similar photos", similar)) }
+        for t in AppModel.junkOrder { if let n = byTag[t] { parts.append(LF("%@: %ld", t.label, n)) } }
+        if vids > 0 { parts.append(LF("%ld videos", vids)) }
+        if other > 0 { parts.append(LF("%ld other", other)) }
+        return parts.joined(separator: L(", "))
+    }
+
+    /// A single-photo list, with the age filter applied.
+    func junkIDs(_ t: Tag) -> [String] {
+        let ids = analysis.junk[t] ?? []
+        guard junkAgeDays > 0 else { return ids }
+        let cutoff = Date().addingTimeInterval(-Double(junkAgeDays) * 86_400)
+        return ids.filter { (features[$0]?.date ?? Date()) < cutoff }
+    }
+
+    // MARK: groups you have looked at
+
+    static func key(_ g: SimilarGroup) -> String { g.members.sorted().joined(separator: "|") }
+    func isReviewed(_ g: SimilarGroup) -> Bool { reviewedGroups.contains(AppModel.key(g)) }
+    func toggleReviewed(_ g: SimilarGroup) {
+        let k = AppModel.key(g)
+        if reviewedGroups.contains(k) { reviewedGroups.remove(k) } else { reviewedGroups.insert(k) }
+    }
+
+    // MARK: why this photo
+
+    /// Where a photo stands in its group on the things the ranking looks at, for the preview.
+    func explanation(_ id: String) -> String? {
+        guard let g = analysis.groups.first(where: { $0.members.contains(id) }), g.members.count > 1,
+              let me = features[id] else { return nil }
+        let members = g.members.compactMap { features[$0] }
+        func place(_ v: (PhotoFeatures) -> Double?) -> String? {
+            guard let mine = v(me) else { return nil }
+            let better = members.filter { (v($0) ?? -Double.infinity) > mine }.count
+            return LF("#%ld", better + 1)
+        }
+        var parts: [String] = []
+        if let s = place({ $0.subjectSharpness ?? $0.sharpness }) { parts.append(LF("sharpness %@", s)) }
+        if let s = place({ $0.faceQuality.map { Double($0) } }) { parts.append(LF("faces %@", s)) }
+        if let s = place({ $0.aesthetics.map { Double($0) } }) { parts.append(LF("aesthetics score %@", s)) }
+        if let s = place({ -(abs($0.brightness - 0.5) + $0.darkFraction + $0.brightFraction) }) { parts.append(LF("exposure %@", s)) }
+        if me.facesWithEyes > 0 { parts.append(me.eyesClosed > 0 ? L("someone's eyes are closed") : L("no closed eyes")) }
+        let sure = g.confident ? L("Both methods agree.") : L("The two methods disagree or the difference is small.")
+        return LF("Among the %ld photos of this group: %@. %@", members.count, parts.joined(separator: L(", ")), sure)
+    }
+
+    // MARK: videos
+
+    /// Reads the list of videos and their sizes (no video data).
+    func loadVideos() {
+        guard !loadingVideos else { return }
+        loadingVideos = true
+        withLibrary(reload: false) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let r = PhotoLibrary.fetchVideos()
+                DispatchQueue.main.async {
+                    self.videoAssets = r.assets
+                    self.videoBytes = Dictionary(r.items.map { ($0.id, $0.bytes) }, uniquingKeysWith: { a, _ in a })
+                    self.videos = r.items
+                    self.loadingVideos = false
+                }
+            }
+        }
+    }
+
+    // MARK: changes made in Photos
+
+    /// Photos deleted in Apple's Photos app while this app is open disappear from the lists here too.
+    private func watchLibrary() {
+        guard watcher == nil else { return }
+        let w = LibraryWatcher { [weak self] change in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var gone: [String] = []
+                for (id, a) in self.assets where change.changeDetails(for: a)?.objectWasDeleted == true { gone.append(id) }
+                for (id, a) in self.videoAssets where change.changeDetails(for: a)?.objectWasDeleted == true { gone.append(id) }
+                if !gone.isEmpty { self.remove(gone) }
+            }
+        }
+        PHPhotoLibrary.shared().register(w)
+        watcher = w
     }
 
     var selectedSorted: [String] {
@@ -682,13 +782,13 @@ final class AppModel: ObservableObject {
         switch e.keyCode {
         case 49:  // Space
             if previewID != nil { previewID = nil; return nil }
-            if let f = focused, features[f] != nil { previewID = f; return nil }
+            if let f = focused, asset(f) != nil { previewID = f; return nil }
             return e
         case 53:  // Esc
             if previewID != nil { previewID = nil; return nil }
             return e
         case 7:   // X: tick or untick the selected photo
-            guard let f = focused, features[f] != nil else { return e }
+            guard let f = focused, asset(f) != nil else { return e }
             toggle(f); return nil
         case 40:  // K: keep the selected photo, tick the rest of its group
             guard let f = focused, let g = analysis.groups.first(where: { $0.members.contains(f) }) else { return e }

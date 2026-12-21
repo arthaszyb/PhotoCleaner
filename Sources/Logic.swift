@@ -1,6 +1,14 @@
 // Pure logic: tags, grouping, best pick, junk rules. Only Foundation, no Apple-only frameworks.
 import Foundation
 
+/// Localised text. The code holds English; zh-Hans.lproj/Localizable.strings holds the Chinese.
+func L(_ key: String) -> String { NSLocalizedString(key, comment: "") }
+
+/// Localised text with values: LF("%ld photos", n). Use %ld for Int, %lld for Int64, %@ for String.
+func LF(_ key: String, _ args: CVarArg...) -> String {
+    String(format: NSLocalizedString(key, comment: ""), arguments: args)
+}
+
 // MARK: - Tag dictionary
 
 enum TagKind: Int, Comparable {
@@ -13,20 +21,35 @@ enum TagKind: Int, Comparable {
 }
 
 enum Tag: String, CaseIterable, Hashable {
-    // kept photo
-    case best = "最佳", userPick = "你选的"
-    // the two ranking methods disagree, or the photos are too close to call
-    case closeCall = "需要你挑"
-    // protection
-    case favorite = "收藏", edited = "已编辑", inAlbum = "在相册", hidden = "已隐藏"
-    // similar group (relative to the best one)
-    case exactDuplicate = "完全重复", nearDuplicate = "近乎相同", burst = "连拍相似"
-    case blurrier = "更模糊", worseExposure = "曝光较差", worseFace = "人脸较差"
-    case lowerScore = "评分较低", lowerResolution = "分辨率较低", closedEyes = "闭眼"
-    // single photo rules
-    case screenshot = "截图", textPhoto = "文字照", receipt = "票据", tempInfo = "临时信息"
-    case tooDark = "过暗", tooBright = "过曝", veryBlurry = "严重模糊", utility = "工具类照片"
-    case idNumber = "含证件/卡号"
+    // The raw value is the English label; Chinese comes from zh-Hans.lproj/Localizable.strings.
+    case best = "Best"
+    case userPick = "Your pick"
+    case closeCall = "Needs your pick"
+    case favorite = "Favourite"
+    case edited = "Edited"
+    case inAlbum = "In an album"
+    case hidden = "Hidden"
+    case exactDuplicate = "Exact duplicate"
+    case nearDuplicate = "Near duplicate"
+    case burst = "Burst similar"
+    case blurrier = "Blurrier"
+    case worseExposure = "Worse exposure"
+    case worseFace = "Worse face"
+    case lowerScore = "Lower score"
+    case lowerResolution = "Lower resolution"
+    case closedEyes = "Closed eyes"
+    case screenshot = "Screenshot"
+    case textPhoto = "Text photo"
+    case receipt = "Receipt"
+    case tempInfo = "Temporary info"
+    case tooDark = "Too dark"
+    case tooBright = "Overexposed"
+    case veryBlurry = "Very blurry"
+    case utility = "Utility photo"
+    case idNumber = "ID or card number"
+
+    /// The tag as shown, in the language of the Mac.
+    var label: String { L(rawValue) }
 
     var kind: TagKind {
         switch self {
@@ -41,31 +64,31 @@ enum Tag: String, CaseIterable, Hashable {
     /// One short line shown on hover, so the tag stays short on the card.
     var help: String {
         switch self {
-        case .best: return "这一组里综合评分最高的一张"
-        case .userPick: return "你点了“设为保留”"
-        case .closeCall: return "两种挑选方法意见不一致，或几张差别很小，所以没有预先勾选。点你想留的那张的“设为保留”"
-        case .closedEyes: return "有人闭眼，保留的那张没有"
-        case .favorite: return "你在“照片”里收藏过"
-        case .edited: return "你在“照片”里编辑过"
-        case .inAlbum: return "在某个相册里（包括 App 自动建的相册）。只是提示，不会阻止勾选"
-        case .hidden: return "你把它隐藏了"
-        case .exactDuplicate: return "和保留的那张完全一样"
-        case .nearDuplicate: return "和保留的那张几乎一样"
-        case .burst: return "同一场景连拍，保留的那张更好"
-        case .blurrier: return "比保留的那张模糊"
-        case .worseExposure: return "比保留的那张更暗或更亮"
-        case .worseFace: return "人脸清晰度或表情不如保留的那张"
-        case .lowerScore: return "系统美学评分低于保留的那张"
-        case .lowerResolution: return "分辨率比保留的那张低"
-        case .screenshot: return "屏幕截图"
-        case .textPhoto: return "画面大部分是文字"
-        case .receipt: return "识别到小票、发票或账单"
-        case .tempInfo: return "识别到取件码、车位、登机口等临时信息"
-        case .tooDark: return "画面几乎全黑"
-        case .tooBright: return "画面大面积过曝"
-        case .veryBlurry: return "严重模糊"
-        case .utility: return "系统判断为记录用途的照片（文件、白板、物品等）"
-        case .idNumber: return "识别到身份证号或银行卡号，建议移到“已隐藏”而不是删除"
+        case .best: return L("The best photo of this group overall")
+        case .userPick: return L("You pressed “Keep this one”")
+        case .closeCall: return L("The two ranking methods disagree, or the photos are too close to call, so nothing is ticked. Press “Keep this one” on the photo you want")
+        case .favorite: return L("You marked it as a favourite in Photos")
+        case .edited: return L("You edited it in Photos")
+        case .inAlbum: return L("In an album (including albums apps create on their own). Shown only; it does not stop ticking")
+        case .hidden: return L("You hid it")
+        case .exactDuplicate: return L("Identical to the kept photo")
+        case .nearDuplicate: return L("Almost identical to the kept photo")
+        case .burst: return L("Same scene shot in a burst; the kept photo is better")
+        case .blurrier: return L("Blurrier than the kept photo")
+        case .worseExposure: return L("Darker or brighter than the kept photo")
+        case .worseFace: return L("Faces less sharp or a worse expression than in the kept photo")
+        case .lowerScore: return L("Lower aesthetics score than the kept photo")
+        case .lowerResolution: return L("Lower resolution than the kept photo")
+        case .closedEyes: return L("Someone has their eyes closed; the kept photo has none closed")
+        case .screenshot: return L("A screen capture")
+        case .textPhoto: return L("Mostly text")
+        case .receipt: return L("A receipt, invoice or bill was recognised")
+        case .tempInfo: return L("Temporary info was recognised: pickup code, parking spot, boarding gate and the like")
+        case .tooDark: return L("Almost completely black")
+        case .tooBright: return L("Large overexposed areas")
+        case .veryBlurry: return L("Very blurry")
+        case .utility: return L("The system sees it as a record shot (document, whiteboard, object and so on)")
+        case .idNumber: return L("An ID or bank card number was recognised; hiding it is suggested instead of deleting")
         }
     }
 }

@@ -33,6 +33,7 @@ if [ ! -x "$APP/Contents/MacOS/PhotoCleaner" ]; then
 fi
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp -R Resources/*.lproj "$APP/Contents/Resources/"   # English and Chinese (Simplified) text
 touch "$APP"    # so Finder and the Dock pick up the new icon
 # ad-hoc signature so macOS can remember the Photos permission for this app
 codesign --force --deep --sign - "$APP"

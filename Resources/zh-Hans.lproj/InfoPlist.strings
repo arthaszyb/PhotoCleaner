@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "照片清理";
+"CFBundleName" = "照片清理";
+"NSPhotoLibraryUsageDescription" = "分析你的照片，找出相似照片和杂图，并在你确认后删除你勾选的照片。所有分析都在这台 Mac 上完成，不上传。";

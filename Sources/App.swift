@@ -4,10 +4,14 @@ import SwiftUI
 struct PhotoCleanerApp: App {
     @StateObject private var model = AppModel()
     var body: some Scene {
-        WindowGroup("照片清理") {
+        WindowGroup("PhotoCleaner") {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 1000, minHeight: 680)
+        }
+        Settings {
+            SettingsView()
+                .environmentObject(model)
         }
     }
 }

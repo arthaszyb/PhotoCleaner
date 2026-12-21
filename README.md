@@ -1,4 +1,4 @@
-# PhotoCleaner (macOS app, v0.2.4)
+# PhotoCleaner (macOS app, v0.3.0)
 
 A native macOS app that analyses your Photos library on your Mac: it groups similar shots, picks the best one in each group, and flags screenshots, receipts, accidental shots and other clutter.
 You tick the photos you want gone; they are deleted only after you confirm (macOS asks again, and deleted photos stay in Recently Deleted for 30 days).
@@ -16,20 +16,21 @@ cd PhotoCleaner
 bash build.sh && open build/PhotoCleaner.app
 ```
 
-The first time you start an analysis, macOS asks for access to Photos. Choose "Allow Full Access".
+The first time you start an analysis, macOS asks for access to Photos. Choose "Allow Full Access". With limited access (only photos you picked) the app still works, analyses only those photos and says so; the welcome page and the warning bar have a button that opens System Settings > Privacy & Security > Photos.
 
 ## Usage
 1. Pick a batch size at the top (200 / 500 / 2,000 photos, or the whole library at once) and press "Start". The newest photos come first.
-2. When you are done with a batch, press "Next batch". It analyses the next, older photos with the same batch size. A batch always ends at a pause in shooting, so a burst is never split between two batches.
+2. When you are done with a batch, press "Next batch". The app remembers where the next batch starts, so "Next batch" (or "Continue where I left off" on the welcome page) still works after you quit and reopen it. It analyses the next, older photos with the same batch size. A batch always ends at a pause in shooting, so a burst is never split between two batches.
 3. To go through the whole library, press "Analyse whole library in batches". It runs in the background (tens of minutes to hours for a large library) and keeps the Mac from sleeping. Afterwards the sidebar lists every batch with its groups, suggested deletions and size; open one, review it, and press "Done with this batch, next" to mark it reviewed and open the next one. Stopping or quitting keeps everything analysed so far, and running it again reuses those results.
 4. Similar photos come in two lists:
    - "Confident": both ranking methods picked the same photo and it is clearly better. The other photos are ticked.
    - "Needs your pick": the two methods disagree or the photos are too close to call. Nothing is ticked; press "Keep this one" on the photo you want, and the others in the group are ticked.
 5. A group is listed only if at least one photo in it may be deleted. Groups where every other photo is a favourite, edited or hidden are left out and counted in the status line.
 6. Only the small circle in the top-left corner of a photo ticks or unticks it (red with a checkmark = will be deleted). Clicking a photo just selects it (blue outline).
-7. Press Space to preview the selected photo; Space or Esc closes the preview, ← and → move to the previous or next photo, and you can tick photos from the preview. Double-click also opens it.
+7. Keyboard: Space previews the selected photo (Space or Esc closes it), ← and → move to the previous or next photo, X ticks or unticks the selected photo, and K keeps the selected photo and ticks the rest of its group. Double-click also opens the preview. Each group header shows how many of its photos are ticked and how much space they take.
 8. The Deleted page records how many photos the app has deleted over time and how much space that freed, with thumbnails and reason tags (thumbnails for the latest 3,000 photos). Photos has no public API for Recently Deleted, so the app keeps its own record.
-9. "Delete N ticked" at the bottom (or ⌘⌫) asks once in the app, then macOS asks again.
+9. "Delete N ticked" at the bottom (or ⌘⌫) asks once in the app, then macOS asks again. The app's confirmation shows where the ticked photos come from (similar photos, screenshots, and so on), warns that with iCloud Photos the deletion reaches all your devices, and suggests a look at the Ticked list when more than 300 photos are ticked. After deleting, an "Open Photos" button takes you to Apple's Photos app, where Recently Deleted keeps them for 30 days.
+10. Settings (batch size, iCloud previews, text recognition, similarity and burst gap) are remembered between launches.
 
 ## Settings at the bottom
 - **Similarity** (strict to loose): how alike two photos must be to land in one group. It is a limit on the distance between Vision feature prints: about 0.2 means nearly identical, 0.5 (default) the same scene with a small change of angle or expression, 0.8 and above only roughly the same subject.

@@ -233,7 +233,7 @@ struct PreviewSheet: View {
                 .buttonStyle(.plain)
                 Text(pos).foregroundStyle(.secondary).font(.callout.monospacedDigit())
                 Spacer()
-                Text("空格或 Esc 关闭，← → 切换").font(.callout).foregroundStyle(.secondary)
+                Text("空格或 Esc 关闭，← → 切换，X 勾选，K 设为保留").font(.callout).foregroundStyle(.secondary)
                 Button("‹") { model.step(-1) }
                 Button("›") { model.step(1) }
                 Button("关闭") { model.previewID = nil }
@@ -261,9 +261,15 @@ struct GroupCard: View {
     let group: SimilarGroup
 
     var body: some View {
+        let ticked = group.members.filter { model.selected.contains($0) }
+        let bytes = ticked.reduce(Int64(0)) { $0 + (model.features[$1]?.fileSize ?? 0) }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("\(group.members.count) 张").font(.headline)
+                if !ticked.isEmpty {
+                    Text("勾选 \(ticked.count) 张，约 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                        .foregroundStyle(.secondary)
+                }
                 if let d = model.features[group.bestID]?.date {
                     Text(d.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
                 }
@@ -291,6 +297,9 @@ struct DetailView: View {
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+                if showWelcome {
+                    WelcomeView()
+                } else {
                 switch model.section ?? .similar {
                 case .similar:
                     let groups = model.confidentGroups
@@ -328,6 +337,7 @@ struct DetailView: View {
                 case .batches:
                     BatchListView()
                 }
+                }
             }
             .padding(16)
         }
@@ -335,6 +345,12 @@ struct DetailView: View {
             if let id { withAnimation { proxy.scrollTo(id) } }
         }
         }
+    }
+
+    /// Nothing analysed yet, or no access: show how the app works instead of an empty list.
+    private var showWelcome: Bool {
+        guard model.features.isEmpty, !model.scanning else { return false }
+        return model.section != .deleted && model.section != .batches
     }
 
     private func empty(_ s: String) -> some View {
@@ -373,6 +389,12 @@ struct DeletedView: View {
             }
             Text("这里是“照片清理”自己记下的删除记录，只存在这台 Mac 上。删掉的照片先放在“照片”的“最近删除”里，30 天后系统才真正释放空间；在那里恢复的照片仍会算在这里。")
                 .font(.callout).foregroundStyle(.secondary)
+            if recent > 0 {
+                HStack {
+                    Text("最近 30 天删除的 \(recent) 张还在“最近删除”里，可以恢复。").font(.callout)
+                    Button("打开“照片”") { PhotoLibrary.openPhotosApp() }
+                }
+            }
             if log.batches.isEmpty {
                 Text("还没有用这个 App 删除过照片。").foregroundStyle(.secondary).padding(.vertical, 30)
             }
@@ -381,6 +403,14 @@ struct DeletedView: View {
                 Button("清空删除记录…") { model.confirmClearLog = true }
             }
         }
+    }
+}
+
+extension DeletedView {
+    /// Photos deleted in the last 30 days: still in Recently Deleted, unless you emptied it.
+    var recent: Int {
+        let since = Date().addingTimeInterval(-30 * 86_400)
+        return model.log.batches.filter { $0.at > since }.reduce(0) { $0 + $1.items.count }
     }
 }
 
@@ -535,22 +565,34 @@ struct ContentView: View {
             Text(confirmText)
         }
         .alert(model.message ?? "", isPresented: Binding(get: { model.message != nil },
-                                                         set: { if !$0 { model.message = nil } })) {
-            Button("好") { model.message = nil }
+                                                         set: { if !$0 { model.message = nil; model.messageOffersPhotos = false } })) {
+            if model.messageOffersPhotos {
+                Button("打开“照片”") { PhotoLibrary.openPhotosApp(); model.message = nil; model.messageOffersPhotos = false }
+            }
+            Button("好") { model.message = nil; model.messageOffersPhotos = false }
         }
     }
 
     private var confirmText: String {
-        var s = "约 \(ByteCountFormatter.string(fromByteCount: model.selectedBytes, countStyle: .file))。"
+        var s = "约 \(ByteCountFormatter.string(fromByteCount: model.selectedBytes, countStyle: .file))：\(model.selectedBreakdown)。"
+        s += "如果这台 Mac 开着 iCloud 照片，删除会同步到你所有登录同一 Apple 账户的设备（iPhone、iPad 等）。"
+        if model.selected.count > 300 { s += "数量较多，建议先在左边“已勾选”里过一遍。" }
         if model.selectedProtected > 0 { s += "其中 \(model.selectedProtected) 张是收藏、编辑过或已隐藏的照片。" }
         if model.selectedInAlbum > 0 { s += "其中 \(model.selectedInAlbum) 张在你的某个相册里，删除后也会从相册里消失。" }
-        s += "macOS 还会再确认一次。删掉的照片在“最近删除”里保留 30 天。"
+        s += "macOS 还会再确认一次。删掉的照片在“照片”的“最近删除”里保留 30 天，可以恢复。"
         return s
     }
 
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.scanning { ProgressView(value: model.progress) }
+            if model.limitedAccess {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.orange)
+                    Text("你只允许“照片清理”访问部分照片，其余照片不会被分析。").font(.callout)
+                    Button("打开系统设置") { PhotoLibrary.openPrivacySettings() }
+                }
+            }
             if !model.batchLabel.isEmpty && !model.runningAll {
                 HStack(spacing: 10) {
                     Text(model.batchLabel).font(.callout)
@@ -711,5 +753,54 @@ struct BatchRow: View {
         return Text(text).font(.caption.weight(.semibold)).foregroundStyle(color)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+    }
+}
+
+// MARK: - First run
+
+struct WelcomeView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("清理相似照片和没用的截图").font(.title2.weight(.semibold))
+            Text("所有分析都在这台 Mac 上完成，照片不会上传。没有你的确认，任何照片都不会被删除。")
+                .foregroundStyle(.secondary)
+            if model.authorized == false {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("还没有访问“照片”的权限。").font(.headline)
+                    Text("在 系统设置 → 隐私与安全性 → 照片 里给“照片清理”选“完全访问”，然后回来点“开始分析”。")
+                    Button("打开系统设置") { PhotoLibrary.openPrivacySettings() }
+                }
+                .padding(12)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                step(1, "在上方选每批分析多少张。从最新的照片开始，处理完一批再点“下一批”。")
+                step(2, "点“开始分析”。第一次比较慢，之后只分析新的或改过的照片。想一次跑完整个图库，用“整库分批分析”，跑完再逐批查看。")
+                step(3, "看“有把握”和“需要你挑”两个列表。左上角的圆圈勾选要删的照片，或者在想留的那张上点“设为保留”。")
+                step(4, "点底部的删除。删掉的照片在“照片”的“最近删除”里保留 30 天。")
+            }
+            Text("快捷键：空格预览，← → 切换，X 勾选或取消，K 设为保留，⌘⌫ 删除勾选的照片。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button("开始分析") { model.start() }
+                    .buttonStyle(.borderedProminent)
+                if model.canGoNext {
+                    Button("从上次停下的地方继续") { model.nextBatch() }
+                }
+            }
+        }
+        .frame(maxWidth: 640, alignment: .leading)
+        .padding(30)
+    }
+
+    private func step(_ n: Int, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(n)").font(.callout.weight(.bold))
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.accentColor.opacity(0.18)))
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

@@ -13,16 +13,28 @@ enum NavItem: Hashable {
 }
 
 final class AppModel: ObservableObject {
-    // scan settings
-    @Published var limitChoice = 500          // photos per batch; 0 = the whole library at once
-    @Published var allowICloud = true         // small previews only, never the original
-    @Published var useOCR = true
+    // settings, remembered between launches
+    @Published var limitChoice = Saved.int("limitChoice", 500) {        // photos per batch; 0 = the whole library at once
+        didSet { Saved.set(limitChoice, "limitChoice") }
+    }
+    @Published var allowICloud = Saved.bool("allowICloud", true) {      // small previews only, never the original
+        didSet { Saved.set(allowICloud, "allowICloud") }
+    }
+    @Published var useOCR = Saved.bool("useOCR", true) {
+        didSet { Saved.set(useOCR, "useOCR") }
+    }
     // grouping settings (changing them regroups in the background, no re-scan)
-    @Published var distance: Double = 0.5 { didSet { regroup() } }
-    @Published var windowMinutes: Double = 3 { didSet { regroup() } }
+    @Published var distance = Saved.double("distance", 0.5) {
+        didSet { Saved.set(distance, "distance"); regroup() }
+    }
+    @Published var windowMinutes = Saved.double("windowMinutes", 3) {
+        didSet { Saved.set(windowMinutes, "windowMinutes"); regroup() }
+    }
 
     // state
     @Published var authorized: Bool?
+    @Published var limitedAccess = false      // you allowed only some photos
+    @Published var messageOffersPhotos = false // the open message gets an "Open Photos" button
     @Published var scanning = false
     @Published var grouping = false
     @Published var progress = 0.0
@@ -59,7 +71,10 @@ final class AppModel: ObservableObject {
     private var library: [PHAsset] = []        // the whole library, newest first
     private var libraryIndex: [String: Int] = [:]
     private var albumIDs = Set<String>()
-    private var nextStartID: String?           // first photo of the next normal batch
+    /// First photo of the next normal batch. Remembered, so "Next batch" still works after you quit the app.
+    private var nextStartID: String? = UserDefaults.standard.string(forKey: "nextStartID") {
+        didSet { UserDefaults.standard.set(nextStartID, forKey: "nextStartID") }
+    }
     private var activity: NSObjectProtocol?
     private let stopFlag = AtomicFlag()
     private let groupQueue = DispatchQueue(label: "photocleaner.group", qos: .userInitiated)
@@ -124,9 +139,10 @@ final class AppModel: ObservableObject {
     /// Authorises, reads the list of photos (not the photos themselves) and then runs `then` on the main thread.
     private func withLibrary(reload: Bool, then: @escaping () -> Void) {
         Task { @MainActor in
-            let ok = await PhotoLibrary.authorize()
-            self.authorized = ok
-            guard ok else { self.status = LibraryError.notAuthorized.errorDescription!; return }
+            let access = await PhotoLibrary.authorize()
+            self.authorized = access != .denied
+            self.limitedAccess = access == .limited
+            guard access != .denied else { self.status = LibraryError.notAuthorized.errorDescription!; return }
             if !reload && !self.library.isEmpty { then(); return }
             self.status = "正在读取图库……"
             DispatchQueue.global(qos: .userInitiated).async {
@@ -168,8 +184,15 @@ final class AppModel: ObservableObject {
             if let next = batchRecords.first(where: { $0.number > c }) { openBatch(next.number) }
             return
         }
-        guard let id = nextStartID, let i = libraryIndex[id] else { return }
-        scan(AppModel.range(in: library, from: i, size: limitChoice, gap: windowMinutes * 60), number: nil)
+        guard let id = nextStartID else { return }
+        withLibrary(reload: false) {     // after a relaunch the photo list is read first
+            guard let i = self.libraryIndex[id] else {
+                self.nextStartID = nil
+                self.status = "上次停下的那张照片已经不在图库里了。请点“开始分析”，从最新的照片重新开始。"
+                return
+            }
+            self.scan(AppModel.range(in: self.library, from: i, size: self.limitChoice, gap: self.windowMinutes * 60), number: nil)
+        }
     }
 
     /// Stops a running scan. What was analysed so far is shown and stays in the cache.
@@ -475,6 +498,17 @@ final class AppModel: ObservableObject {
         let sure = result.groups.filter { $0.confident }.count
         var s = note + "分析了 \(features.count - skipped) 张：\(sure) 组有把握，\(result.groups.count - sure) 组需要你挑，\(junk) 张命中单张规则，预先勾选 \(n) 张。"
         if result.skippedGroups > 0 { s += " 另有 \(result.skippedGroups) 组相似照片都是收藏、编辑过或隐藏的，没有列出。" }
+        if limitedAccess { s += " 你只允许了部分照片，没选的照片不会被分析。" }
+        // keep the whole-library list in step with what you see after ticking changes or deletions
+        if let c = currentBatch, let k = batchRecords.firstIndex(where: { $0.number == c }) {
+            let ids = result.verdicts.filter { $0.value.suggestion == .delete }.map { $0.key }
+            batchRecords[k].groups = result.groups.count
+            batchRecords[k].needsPick = result.groups.count - sure
+            batchRecords[k].suggested = ids.count
+            batchRecords[k].suggestedBytes = ids.reduce(Int64(0)) { $0 + (features[$1]?.fileSize ?? 0) }
+            batchRecords[k].junk = junk
+            saveRun()
+        }
         if skipped > 0 {
             s += " \(skipped) 张没取到预览，只按截图标记判断"
             s += allowICloud ? "。" : "（可以打开“iCloud 小图”再分析）。"
@@ -539,7 +573,8 @@ final class AppModel: ObservableObject {
                 self.remove(Array(gone))
                 let bytes: Int64 = done.reduce(0) { $0 + $1.bytes }
                 let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                self.message = "已删除 \(done.count) 张，约 \(size)。它们在“照片”的“最近删除”里，30 天内可以恢复。左边“已删除”里有记录。"
+                self.message = "已删除 \(done.count) 张，约 \(size)。它们在“照片”的“最近删除”里，30 天内可以恢复，30 天后系统才真正释放空间。左边“已删除”里有记录。"
+                self.messageOffersPhotos = true
             } catch {
                 let ns = error as NSError
                 if ns.domain == PHPhotosErrorDomain && ns.code == 3072 {  // PHPhotosErrorUserCancelled
@@ -609,6 +644,23 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Where the ticked photos come from, for the delete confirmation: "相似照片 120 张，截图 40 张".
+    var selectedBreakdown: String {
+        let inGroups = Set(analysis.groups.flatMap { $0.members })
+        var junkOf: [String: Tag] = [:]
+        for (t, ids) in analysis.junk { for id in ids { junkOf[id] = t } }
+        var similar = 0, other = 0
+        var byTag: [Tag: Int] = [:]
+        for id in selected {
+            if inGroups.contains(id) { similar += 1 } else if let t = junkOf[id] { byTag[t, default: 0] += 1 } else { other += 1 }
+        }
+        var parts: [String] = []
+        if similar > 0 { parts.append("相似照片 \(similar) 张") }
+        for t in AppModel.junkOrder { if let n = byTag[t] { parts.append("\(t.rawValue) \(n) 张") } }
+        if other > 0 { parts.append("其他 \(other) 张") }
+        return parts.joined(separator: "，")
+    }
+
     var selectedSorted: [String] {
         selected.sorted { (features[$0]?.date ?? .distantPast) > (features[$1]?.date ?? .distantPast) }
     }
@@ -635,6 +687,12 @@ final class AppModel: ObservableObject {
         case 53:  // Esc
             if previewID != nil { previewID = nil; return nil }
             return e
+        case 7:   // X: tick or untick the selected photo
+            guard let f = focused, features[f] != nil else { return e }
+            toggle(f); return nil
+        case 40:  // K: keep the selected photo, tick the rest of its group
+            guard let f = focused, let g = analysis.groups.first(where: { $0.members.contains(f) }) else { return e }
+            setKeeper(f, in: g); return nil
         case 123: return step(-1) ? nil : e   // ←
         case 124: return step(1) ? nil : e    // →
         default: return e
@@ -707,4 +765,18 @@ final class LockedDict {
     private var d = [String: Data]()
     func set(_ k: String, _ v: Data) { lock.lock(); d[k] = v; lock.unlock() }
     func all() -> [String: Data] { lock.lock(); defer { lock.unlock() }; return d }
+}
+
+/// Settings kept in UserDefaults between launches.
+enum Saved {
+    static func int(_ key: String, _ fallback: Int) -> Int {
+        UserDefaults.standard.object(forKey: key) == nil ? fallback : UserDefaults.standard.integer(forKey: key)
+    }
+    static func bool(_ key: String, _ fallback: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key) == nil ? fallback : UserDefaults.standard.bool(forKey: key)
+    }
+    static func double(_ key: String, _ fallback: Double) -> Double {
+        UserDefaults.standard.object(forKey: key) == nil ? fallback : UserDefaults.standard.double(forKey: key)
+    }
+    static func set(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
 }

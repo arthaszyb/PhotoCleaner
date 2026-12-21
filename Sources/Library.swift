@@ -12,18 +12,35 @@ struct ScanOptions {
 enum LibraryError: LocalizedError {
     case notAuthorized
     var errorDescription: String? {
-        "没有访问“照片”的权限。请在 系统设置 → 隐私与安全性 → 照片 里打开“照片清理”，然后重新打开 App。"
+        "没有访问“照片”的权限。请在 系统设置 → 隐私与安全性 → 照片 里给“照片清理”选“完全访问”，然后重新打开 App。"
     }
 }
 
 final class PhotoLibrary {
-    static func authorize() async -> Bool {
-        let s = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if s == .authorized { return true }
-        if s == .notDetermined {
-            return await PHPhotoLibrary.requestAuthorization(for: .readWrite) == .authorized
+    enum Access { case full, limited, denied }
+
+    /// Asks once; later calls only read the current state. "Limited" (only photos you picked) still works.
+    static func authorize() async -> Access {
+        var s = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if s == .notDetermined { s = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
+        switch s {
+        case .authorized: return .full
+        case .limited: return .limited
+        default: return .denied
         }
-        return false
+    }
+
+    /// System Settings > Privacy & Security > Photos.
+    static func openPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Opens Apple's Photos app, for example to look at Recently Deleted.
+    static func openPhotosApp() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Photos") else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
     }
 
     /// Newest first.
